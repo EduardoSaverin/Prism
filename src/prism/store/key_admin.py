@@ -9,7 +9,14 @@ from datetime import UTC, datetime
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from prism.core.governance.keys import check_key_name, display_prefix, generate_key, hash_key
+from prism.core.governance.keys import (
+    DEFAULT_BURST_CAPACITY,
+    MAX_RATE_LIMIT_VALUE,
+    check_key_name,
+    display_prefix,
+    generate_key,
+    hash_key,
+)
 from prism.store.admin import AdminError, Sessions
 from prism.store.models import Team, VirtualKey
 from prism.store.team_admin import team_by_name
@@ -47,11 +54,20 @@ async def create_key(
     name: str,
     routes: Sequence[str] = (),
     expires_at: datetime | None = None,
+    rpm: int | None = None,
+    burst_capacity: int | None = None,
 ) -> CreatedKey:
     try:
         check_key_name(name)
     except ValueError as exc:
         raise AdminError(str(exc)) from exc
+    if rpm is not None and not 1 <= rpm <= MAX_RATE_LIMIT_VALUE:
+        raise AdminError(f"RPM must be between 1 and {MAX_RATE_LIMIT_VALUE}.")
+    if burst_capacity is not None:
+        if rpm is None:
+            raise AdminError("Burst capacity requires an RPM limit.")
+        if not 1 <= burst_capacity <= MAX_RATE_LIMIT_VALUE:
+            raise AdminError(f"Burst capacity must be between 1 and {MAX_RATE_LIMIT_VALUE}.")
     secret = generate_key()
     now = datetime.now(UTC)
     async with sessions() as session, session.begin():
@@ -65,6 +81,8 @@ async def create_key(
             expires_at=expires_at,
             created_at=now,
             updated_at=now,
+            rpm=rpm,
+            burst_capacity=burst_capacity if burst_capacity is not None else DEFAULT_BURST_CAPACITY,
         )
         session.add(key)
     return CreatedKey(secret, key)

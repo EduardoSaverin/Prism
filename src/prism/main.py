@@ -20,6 +20,7 @@ from prism.core.errors import ErrorKind, PrismError
 from prism.core.gateway import Gateway
 from prism.core.governance.budgets import BudgetTracker
 from prism.core.governance.keys import Authenticator, InMemoryKeyCache, KeyCache
+from prism.core.governance.rate_limits import InMemoryRateLimiter
 from prism.core.usage.batching import BatchingUsageRecorder
 from prism.providers.registry import build_gateway
 
@@ -150,6 +151,7 @@ def create_app(
     app.state.gateway = gateway
     app.state.authenticator = governance.authenticator if governance else None
     app.state.budgets = governance.budgets if governance else None
+    app.state.rate_limiter = InMemoryRateLimiter()
     app.state.usage = usage
     app.state.auth_disabled = auth_disabled
 

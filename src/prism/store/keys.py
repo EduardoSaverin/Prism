@@ -24,6 +24,8 @@ def to_record(row: VirtualKey) -> KeyRecord:
         allowed_routes=tuple(row.allowed_routes),
         expires_at=row.expires_at,
         revoked_at=row.revoked_at,
+        rpm=row.rpm,
+        burst_capacity=row.burst_capacity,
     )
 
 

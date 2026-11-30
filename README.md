@@ -9,7 +9,7 @@
 **An OpenAI-compatible AI gateway.** Prism puts one endpoint in front of many LLM providers. It handles routing, failover, caching, governance and observability, so your applications don't have to.
 
 > [!WARNING]
-> Prism is in early development (pre-alpha, `0.1.0`). The core gateway works: chat completions with streaming, nine providers, retries, fallback chains, circuit breakers, virtual keys and shared hard budgets. Rate limits, caching and metrics are not built yet, and APIs and configuration may change without notice. Planned work is tracked on the [project board](https://github.com/users/EduardoSaverin/projects/3), with one [milestone](https://github.com/EduardoSaverin/Prism/milestones) per phase.
+> Prism is in early development (pre-alpha, `0.1.0`). The core gateway supports chat completions with streaming, nine providers, retries, fallback chains, circuit breakers, virtual keys, shared hard budgets and per-key request limits. APIs and configuration may change without notice. Planned work is tracked on the [project board](https://github.com/users/EduardoSaverin/projects/3), with one [milestone](https://github.com/EduardoSaverin/Prism/milestones) per phase.
 
 ## Why Prism
 
@@ -240,7 +240,16 @@ Every `/v1` request needs a virtual key, sent as `Authorization: Bearer pk-prism
 | --- | --- |
 | No key, an unknown key, or a revoked or expired key | 401 `invalid_api_key` |
 | A route the key is not allowed to use | 403 `permission_denied` |
+| The virtual key's request bucket is empty | 429 `rate_limited` with `Retry-After` |
 | `GET /v1/models` | Lists only the routes the key may use |
+
+Run `prism db-upgrade` to add RPM settings to an existing database.
+Use `prism keys create --team my-team --name my-app --rpm 60 --burst-capacity 5`
+to allow five immediate chat requests and refill one request token per second.
+Burst capacity defaults to one. Omitting `--rpm` creates an unlimited key.
+The gateway consumes one token after authentication and route authorization,
+before checking budgets. Each gateway process maintains its own buckets, and
+restarting it refills them.
 
 Revoking a key takes effect within about 2 seconds: every instance checks the database for changed keys every 2 seconds. With `PRISM_REDIS_URL` set, Redis is a cache shared by all instances, and `prism keys revoke` removes the key from it, so it stops working at once. See [ADR 0008](docs/adr/0008-virtual-keys.md).
 

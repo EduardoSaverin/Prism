@@ -312,6 +312,10 @@ def keys_create(
     expires_in_days: Annotated[
         int | None, typer.Option("--expires-in-days", min=1, help="Expire after this many days.")
     ] = None,
+    rpm: Annotated[int | None, typer.Option("--rpm", min=1, help="Requests per minute.")] = None,
+    burst_capacity: Annotated[
+        int | None, typer.Option("--burst-capacity", min=1, help="Maximum burst (default: 1).")
+    ] = None,
     config: Annotated[
         Path | None,
         typer.Option(
@@ -338,6 +342,8 @@ def keys_create(
             name=name,
             routes=allowed,
             expires_at=expires_at,
+            rpm=rpm,
+            burst_capacity=burst_capacity,
         ),
     )
     typer.echo(f"Created key '{name}' for team '{team}' ({created.key.id}).")
@@ -360,11 +366,23 @@ def keys_list(
     if not listings:
         typer.echo("No keys yet. Create one with: prism keys create --team <team> --name <name>")
         return
-    rows = [["ID", "PREFIX", "NAME", "TEAM", "ROUTES", "STATUS"]]
+    rows = [["ID", "PREFIX", "NAME", "TEAM", "ROUTES", "STATUS", "RPM", "BURST"]]
     for item in listings:
         key = item.key
         routes_text = ",".join(key.allowed_routes) or "all"
-        rows.append([key.id, key.key_prefix, key.name, item.team_name, routes_text, item.status])
+        limited = key.rpm is not None and key.rpm > 0
+        rows.append(
+            [
+                key.id,
+                key.key_prefix,
+                key.name,
+                item.team_name,
+                routes_text,
+                item.status,
+                str(key.rpm) if limited else "unlimited",
+                str(key.burst_capacity) if limited else "-",
+            ]
+        )
     typer.echo(_table(rows))
 
 

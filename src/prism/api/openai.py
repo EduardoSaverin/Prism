@@ -19,6 +19,7 @@ from prism.core.errors import ErrorKind, PrismError
 from prism.core.gateway import Gateway
 from prism.core.governance.budgets import BudgetTracker
 from prism.core.governance.keys import Authenticator, KeyRecord
+from prism.core.governance.rate_limits import InMemoryRateLimiter
 from prism.core.types import ChatChunk, ChatRequest, Target
 
 log = logging.getLogger(__name__)
@@ -99,7 +100,10 @@ async def chat_completions(
     )
 
     budgets: BudgetTracker | None = request.app.state.budgets
+    rate_limiter: InMemoryRateLimiter = request.app.state.rate_limiter
     try:
+        if key is not None:
+            rate_limiter.consume(key)
         if budgets is not None:
             await budgets.admit(ctx)
         if body.stream:

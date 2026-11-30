@@ -12,6 +12,7 @@ from sqlalchemy import update
 
 from prism.core.governance.keys import (
     DISPLAY_PREFIX_LENGTH,
+    Authenticator,
     InMemoryKeyCache,
     KeyRecord,
     hash_key,
@@ -160,13 +161,28 @@ async def test_the_watcher_evicts_a_key_revoked_in_the_database(sessions: Sessio
 async def test_redis_cache_round_trip_and_eviction() -> None:
     client = FakeAsyncRedis()
     cache = RedisKeyCache(client, ttl_s=60)
-    record = KeyRecord(id="k", team_id="t", allowed_routes=("chat",))
+    record = KeyRecord(id="k", team_id="t", allowed_routes=("chat",), rpm=60, burst_capacity=5)
     assert await cache.get("h") is None
     await cache.set("h", record)
     assert await cache.get("h") == record
     assert 0 < await client.ttl(KEY_NAMESPACE + "h") <= 60
     await cache.evict("h")
     assert await cache.get("h") is None
+
+
+async def test_authentication_refreshes_a_cached_key_from_before_rpm(sessions: Sessions) -> None:
+    await create_team(sessions, "ml")
+    created = await create_key(sessions, pepper=PEPPER, team_name="ml", name="limited", rpm=60)
+    async with FakeAsyncRedis() as client:
+        cache = RedisKeyCache(client)
+        key_hash = hash_key(created.secret, PEPPER)
+        await client.set(
+            KEY_NAMESPACE + key_hash, json.dumps({"id": created.key.id, "team_id": "ml"})
+        )
+        auth = Authenticator(SqlKeyLookup(sessions), cache, PEPPER)
+        record = await auth.authenticate(created.secret)
+        assert (record.rpm, record.burst_capacity) == (60, 1)
+        assert await cache.get(key_hash) == record
 
 
 async def test_redis_cache_ignores_unreadable_entries() -> None:

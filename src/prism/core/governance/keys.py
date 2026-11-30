@@ -25,6 +25,8 @@ KEY_PREFIX = "pk-prism-"
 DISPLAY_PREFIX_LENGTH = len(KEY_PREFIX) + 8
 MIN_PEPPER_LENGTH = 32
 MAX_KEY_NAME_LENGTH = 128
+DEFAULT_BURST_CAPACITY = 1
+MAX_RATE_LIMIT_VALUE = 2**31 - 1
 
 _INVALID_KEY = "Invalid or missing API key."
 
@@ -88,6 +90,8 @@ class KeyRecord:
     allowed_routes: tuple[str, ...] = ()
     expires_at: datetime | None = None
     revoked_at: datetime | None = None
+    rpm: int | None = None
+    burst_capacity: int = DEFAULT_BURST_CAPACITY
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "expires_at", _as_utc(self.expires_at))
@@ -105,12 +109,15 @@ class KeyRecord:
             "allowed_routes": list(self.allowed_routes),
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
             "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
+            "rpm": self.rpm,
+            "burst_capacity": self.burst_capacity,
         }
 
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> KeyRecord:
         expires = data.get("expires_at")
         revoked = data.get("revoked_at")
+        rpm = data["rpm"]
         return cls(
             id=str(data["id"]),
             team_id=str(data["team_id"]),
@@ -118,6 +125,8 @@ class KeyRecord:
             allowed_routes=tuple(str(r) for r in data.get("allowed_routes", [])),
             expires_at=datetime.fromisoformat(expires) if expires else None,
             revoked_at=datetime.fromisoformat(revoked) if revoked else None,
+            rpm=int(rpm) if rpm is not None else None,
+            burst_capacity=int(data["burst_capacity"]),
         )
 
 

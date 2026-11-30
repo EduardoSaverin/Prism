@@ -153,7 +153,7 @@ def test_serve_needs_the_newest_migration(
     monkeypatch.setenv("PRISM_DATABASE_URL", url)
     result = runner.invoke(app, ["serve"])
     assert result.exit_code == EXIT_BAD_CONFIG
-    assert "at migration 0001, but this version of Prism needs 0004" in result.stderr
+    assert "at migration 0001, but this version of Prism needs 0005" in result.stderr
     assert "prism db-upgrade" in result.stderr
 
 
@@ -228,6 +228,19 @@ def test_teams_create_refuses_an_empty_name(db: str) -> None:
     assert result.exit_code == EXIT_BAD_CONFIG
     assert "cannot be empty" in result.stderr
     assert "No teams yet" in runner.invoke(app, ["teams", "list"]).stdout
+
+
+def test_key_rpm_options_are_saved_and_listed(db: str) -> None:
+    assert runner.invoke(app, ["teams", "create", "ml"]).exit_code == 0
+    command = ["keys", "create", "--team", "ml", "--name", "app", "--burst-capacity", "5"]
+    invalid = runner.invoke(app, command)
+    assert invalid.exit_code != 0
+    assert "Burst capacity requires an RPM limit." in invalid.stderr
+    assert runner.invoke(app, [*command, "--rpm", "60"]).exit_code == 0
+    listed = runner.invoke(app, ["keys", "list"])
+    assert listed.exit_code == 0
+    assert listed.stdout.splitlines()[0].split()[-2:] == ["RPM", "BURST"]
+    assert listed.stdout.splitlines()[1].split()[-2:] == ["60", "5"]
 
 
 def test_keys_create_refuses_an_empty_name(db: str) -> None:
