@@ -92,6 +92,7 @@ class KeyRecord:
     revoked_at: datetime | None = None
     rpm: int | None = None
     burst_capacity: int = DEFAULT_BURST_CAPACITY
+    tpm: int | None = None
 
     def __post_init__(self) -> None:
         object.__setattr__(self, "expires_at", _as_utc(self.expires_at))
@@ -110,6 +111,7 @@ class KeyRecord:
             "expires_at": self.expires_at.isoformat() if self.expires_at else None,
             "revoked_at": self.revoked_at.isoformat() if self.revoked_at else None,
             "rpm": self.rpm,
+            "tpm": self.tpm,
             "burst_capacity": self.burst_capacity,
         }
 
@@ -118,6 +120,7 @@ class KeyRecord:
         expires = data.get("expires_at")
         revoked = data.get("revoked_at")
         rpm = data["rpm"]
+        tpm = data["tpm"]
         return cls(
             id=str(data["id"]),
             team_id=str(data["team_id"]),
@@ -126,6 +129,7 @@ class KeyRecord:
             expires_at=datetime.fromisoformat(expires) if expires else None,
             revoked_at=datetime.fromisoformat(revoked) if revoked else None,
             rpm=int(rpm) if rpm is not None else None,
+            tpm=int(tpm) if tpm is not None else None,
             burst_capacity=int(data["burst_capacity"]),
         )
 

@@ -6,9 +6,12 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from prism.core.types import ChatRequest, Target, Usage
+
+if TYPE_CHECKING:
+    from prism.core.governance.rate_limits import TokenReservation
 
 
 @dataclass
@@ -30,6 +33,8 @@ class RequestContext:
     usage: Usage | None = None
     cost_usd: Decimal | None = None
     metadata: dict[str, Any] = field(default_factory=lambda: {})
+
+    token_reservation: TokenReservation | None = None
 
     def elapsed_s(self) -> float:
         return time.monotonic() - self.started_at

@@ -70,3 +70,66 @@ async def test_rpm_burst_refill_and_key_isolation(tmp_path: Path, stream: bool) 
         now_ns = 3_000_000_000
         assert (await post(default.secret)).status_code == 200
         assert len(provider.calls) == 8
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_tpm_blocks_with_rpm_remaining_and_refunds_unused_tokens(
+    tmp_path: Path, stream: bool
+) -> None:
+    url = f"sqlite+aiosqlite:///{tmp_path / 'tpm.db'}"
+    upgrade(url)
+    pepper = "p" * 32
+    env = {"PRISM_DATABASE_URL": url, "PRISM_KEY_PEPPER": pepper}
+    database = connect_database(env)
+    await create_team(database.sessions, "ml")
+    key = await create_key(
+        database.sessions,
+        pepper=pepper,
+        team_name="ml",
+        name="both",
+        rpm=60,
+        burst_capacity=5,
+        tpm=70,
+    )
+    provider = ScriptedAdapter("a")
+    gateway = build(config_for(["a"], [route("chat", "a")]), {"a": provider}).gateway
+    app = create_app(
+        gateway.config,
+        gateway=gateway,
+        governance=build_governance(env, database),
+        database=database,
+    )
+    now_ns = 0
+    app.state.rate_limiter = InMemoryRateLimiter(clock=lambda: now_ns)
+    headers = {"Authorization": f"Bearer {key.secret}"}
+    body = {
+        "model": "chat",
+        "messages": [{"role": "user", "content": "hi"}],
+        "max_tokens": 35,
+        "stream": stream,
+    }
+
+    async with (
+        app.router.lifespan_context(app),
+        httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client,
+    ):
+        # Each reservation exceeds 40 tokens. Actual usage is 15, so the second
+        # request fits only after unused tokens from the first are returned.
+        for _ in range(2):
+            response = await client.post("/v1/chat/completions", json=body, headers=headers)
+            assert response.status_code == 200
+            if stream:
+                assert "data: [DONE]" in response.text
+
+        denied = await client.post("/v1/chat/completions", json=body, headers=headers)
+        assert denied.status_code == 429
+        assert denied.json()["error"]["code"] == "rate_limited"
+        assert "token rate limit" in denied.json()["error"]["message"]
+        assert int(denied.headers["Retry-After"]) > 0
+        assert len(provider.calls) == 2
+
+        now_ns = int(denied.headers["Retry-After"]) * 1_000_000_000
+        assert (
+            await client.post("/v1/chat/completions", json=body, headers=headers)
+        ).status_code == 200
+        assert len(provider.calls) == 3

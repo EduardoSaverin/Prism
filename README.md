@@ -243,13 +243,24 @@ Every `/v1` request needs a virtual key, sent as `Authorization: Bearer pk-prism
 | The virtual key's request bucket is empty | 429 `rate_limited` with `Retry-After` |
 | `GET /v1/models` | Lists only the routes the key may use |
 
-Run `prism db-upgrade` to add RPM settings to an existing database.
+Run `prism db-upgrade` to add RPM and TPM settings to an existing database.
 Use `prism keys create --team my-team --name my-app --rpm 60 --burst-capacity 5`
 to allow five immediate chat requests and refill one request token per second.
 Burst capacity defaults to one. Omitting `--rpm` creates an unlimited key.
 The gateway consumes one token after authentication and route authorization,
 before checking budgets. Each gateway process maintains its own buckets, and
 restarting it refills them.
+
+Set `--tpm` on key creation to limit input and output tokens per minute. The
+bucket starts with one minute's worth of tokens. Prism reserves estimated input
+tokens plus the output cap for each requested choice before contacting the
+provider. The input estimate uses the serialized messages and tool definitions.
+If the request omits a cap, Prism sends a cap of up to 1,024 output tokens per
+choice, reduced to fit the full bucket. A temporary shortage returns HTTP 429
+with `Retry-After`. A reservation bigger than a full bucket returns HTTP 400.
+Prism adjusts the reservation to reported usage at completion, including at the
+end of a stream. After an upstream attempt with missing usage, Prism keeps
+the original reservation.
 
 Revoking a key takes effect within about 2 seconds: every instance checks the database for changed keys every 2 seconds. With `PRISM_REDIS_URL` set, Redis is a cache shared by all instances, and `prism keys revoke` removes the key from it, so it stops working at once. See [ADR 0008](docs/adr/0008-virtual-keys.md).
 

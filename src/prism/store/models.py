@@ -62,6 +62,7 @@ class VirtualKey(Base):
     # Set on every change. Running instances poll it to evict changed keys from their cache.
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
     rpm: Mapped[int | None] = mapped_column(Integer)
+    tpm: Mapped[int | None] = mapped_column(Integer)
     burst_capacity: Mapped[int] = mapped_column(Integer, server_default="1")
 
 

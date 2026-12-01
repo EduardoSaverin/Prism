@@ -148,7 +148,7 @@ def test_upgrading_legacy_sqlite_preserves_data(legacy_sqlite: Path) -> None:
     upgrade(url)
     upgrade(url)
 
-    assert current_revision(url) == "0005"
+    assert current_revision(url) == "0006"
     with closing(sqlite3.connect(legacy_sqlite)) as connection:
         key = connection.execute("SELECT * FROM virtual_keys").fetchone()
         assert key is not None

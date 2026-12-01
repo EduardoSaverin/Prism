@@ -106,8 +106,10 @@ async def chat_completions(
             rate_limiter.consume(key)
         if budgets is not None:
             await budgets.admit(ctx)
+        if key is not None:
+            rate_limiter.reserve(key, ctx)
         if body.stream:
-            stream = await gateway.stream(body, ctx)
+            stream = await gateway.stream(ctx.request, ctx)
             headers = {
                 **_headers(rid, stream.target),
                 "Cache-Control": "no-cache",
@@ -116,7 +118,7 @@ async def chat_completions(
             return StreamingResponse(
                 _sse(stream.chunks, request, ctx), media_type="text/event-stream", headers=headers
             )
-        result = await gateway.chat(body, ctx)
+        result = await gateway.chat(ctx.request, ctx)
     except BaseException as error:
         await record_usage(request, ctx, error)
         raise

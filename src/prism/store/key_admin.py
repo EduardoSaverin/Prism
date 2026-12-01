@@ -55,6 +55,7 @@ async def create_key(
     routes: Sequence[str] = (),
     expires_at: datetime | None = None,
     rpm: int | None = None,
+    tpm: int | None = None,
     burst_capacity: int | None = None,
 ) -> CreatedKey:
     try:
@@ -63,6 +64,8 @@ async def create_key(
         raise AdminError(str(exc)) from exc
     if rpm is not None and not 1 <= rpm <= MAX_RATE_LIMIT_VALUE:
         raise AdminError(f"RPM must be between 1 and {MAX_RATE_LIMIT_VALUE}.")
+    if tpm is not None and not 1 <= tpm <= MAX_RATE_LIMIT_VALUE:
+        raise AdminError(f"TPM must be between 1 and {MAX_RATE_LIMIT_VALUE}.")
     if burst_capacity is not None:
         if rpm is None:
             raise AdminError("Burst capacity requires an RPM limit.")
@@ -82,6 +85,7 @@ async def create_key(
             created_at=now,
             updated_at=now,
             rpm=rpm,
+            tpm=tpm,
             burst_capacity=burst_capacity if burst_capacity is not None else DEFAULT_BURST_CAPACITY,
         )
         session.add(key)

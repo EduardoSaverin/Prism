@@ -25,6 +25,7 @@ def to_record(row: VirtualKey) -> KeyRecord:
         expires_at=row.expires_at,
         revoked_at=row.revoked_at,
         rpm=row.rpm,
+        tpm=row.tpm,
         burst_capacity=row.burst_capacity,
     )
 
