@@ -248,8 +248,7 @@ Use `prism keys create --team my-team --name my-app --rpm 60 --burst-capacity 5`
 to allow five immediate chat requests and refill one request token per second.
 Burst capacity defaults to one. Omitting `--rpm` creates an unlimited key.
 The gateway consumes one token after authentication and route authorization,
-before checking budgets. Each gateway process maintains its own buckets, and
-restarting it refills them.
+before checking budgets.
 
 Set `--tpm` on key creation to limit input and output tokens per minute. The
 bucket starts with one minute's worth of tokens. Prism reserves estimated input
@@ -262,6 +261,14 @@ Prism adjusts the reservation to reported usage at completion, including at the
 end of a stream. With missing usage, Prism refunds the reservation when every
 attempt is known to have failed before sending. If any attempt may have reached
 a provider, Prism keeps the reservation.
+
+Gateways using the same `PRISM_REDIS_URL` share RPM and TPM allowances. Without
+Redis, each gateway maintains its own buckets. If Redis is unreachable before
+a debit is sent, the gateway uses its local allowance. An ambiguous debit is
+retried with the same ID and returns HTTP 503 if Prism still cannot confirm it.
+TPM settlements stay with the backend that accepted the reservation. Redis
+keeps unsettled reservation records for 24 hours. If settlement still fails
+after retry, Prism logs the failure and leaves the original debit in place.
 
 Revoking a key takes effect within about 2 seconds: every instance checks the database for changed keys every 2 seconds. With `PRISM_REDIS_URL` set, Redis is a cache shared by all instances, and `prism keys revoke` removes the key from it, so it stops working at once. See [ADR 0008](docs/adr/0008-virtual-keys.md).
 

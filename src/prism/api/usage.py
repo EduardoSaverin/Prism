@@ -9,7 +9,7 @@ from fastapi import Request
 from prism.core.context import RequestContext
 from prism.core.errors import ErrorKind, PrismError
 from prism.core.governance.budgets import BudgetTracker
-from prism.core.governance.rate_limits import InMemoryRateLimiter
+from prism.core.governance.rate_limits import RateLimiter
 from prism.core.usage.base import UsageRecorder
 from prism.core.usage.record import STATUS_CANCELLED, STATUS_SUCCESS, usage_record
 
@@ -29,8 +29,8 @@ def status_of(error: BaseException | None) -> str:
 
 async def record_usage(request: Request, ctx: RequestContext, error: BaseException | None) -> None:
     """Charge live budgets independently of the best-effort usage record."""
-    rate_limiter: InMemoryRateLimiter = request.app.state.rate_limiter
-    rate_limiter.settle(ctx)
+    rate_limiter: RateLimiter = request.app.state.rate_limiter
+    await rate_limiter.settle(ctx)
     budgets: BudgetTracker | None = getattr(request.app.state, "budgets", None)
     threshold = await budgets.settle(ctx) if budgets is not None else None
     recorder: UsageRecorder | None = getattr(request.app.state, "usage", None)

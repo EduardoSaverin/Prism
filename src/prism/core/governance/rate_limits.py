@@ -1,17 +1,18 @@
-"""Per-key request and token rate limits for one gateway process."""
+"""Per-key request and token rate limits and their in-memory implementation."""
 
 from __future__ import annotations
 
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Protocol
 
 from prism.core.errors import ErrorKind, PrismError
 from prism.core.governance.keys import KeyRecord
 
 if TYPE_CHECKING:
     from prism.core.context import RequestContext
+    from prism.core.types import ChatRequest
 
 _SECOND_NS = 1_000_000_000
 _MINUTE_NS = 60 * _SECOND_NS
@@ -24,6 +25,15 @@ class TokenReservation:
     key_id: str
     tpm: int
     tokens: int
+    redis_id: str | None = None
+
+
+class RateLimiter(Protocol):
+    async def consume(self, key: KeyRecord) -> None: ...
+
+    async def reserve(self, key: KeyRecord, ctx: RequestContext) -> None: ...
+
+    async def settle(self, ctx: RequestContext) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -90,44 +100,59 @@ class InMemoryRateLimiter:
         self._requests = _Buckets()
         self._tokens = _Buckets()
 
-    def consume(self, key: KeyRecord) -> None:
+    async def consume(self, key: KeyRecord) -> None:
         """Spend one request token, or raise with the time until the next token."""
         if key.rpm is not None and key.rpm > 0:
             self._requests.consume(key.id, key.rpm, key.burst_capacity, 1, self._clock(), "request")
 
-    def reserve(self, key: KeyRecord, ctx: RequestContext) -> None:
-        """Reserve estimated input plus the output cap before calling a provider."""
-        tpm = key.tpm
-        if tpm is None or tpm <= 0:
+    async def reserve(self, key: KeyRecord, ctx: RequestContext) -> None:
+        prepared = prepare_reservation(key, ctx.request)
+        if prepared is None:
             return
-        request = ctx.request
-        prompt = request.model_dump_json(include=_PROMPT_FIELDS, exclude_none=True)
-        input_tokens = (len(prompt.encode("utf-8")) + 3) // 4
-        choices = request.n or 1
-        requested_cap = request.max_completion_tokens or request.max_tokens
-        cap = (
-            requested_cap
-            if requested_cap is not None
-            else min(_DEFAULT_OUTPUT_CAP, (tpm - input_tokens) // choices)
+        reservation, request = prepared
+        self._tokens.consume(
+            key.id, reservation.tpm, reservation.tpm, reservation.tokens, self._clock(), "token"
         )
-        tokens = input_tokens + cap * choices
-        if cap < 1 or tokens > tpm:
-            raise PrismError(
-                ErrorKind.INVALID_REQUEST,
-                "This request's token reservation exceeds the virtual key's TPM capacity. "
-                "Reduce the input size, output cap, or number of choices.",
-            )
-        self._tokens.consume(key.id, tpm, tpm, tokens, self._clock(), "token")
-        ctx.token_reservation = TokenReservation(key.id, tpm, tokens)
-        if requested_cap is None:
-            ctx.request = request.model_copy(update={"max_completion_tokens": cap})
+        ctx.token_reservation = reservation
+        ctx.request = request
 
-    def settle(self, ctx: RequestContext) -> None:
+    async def settle(self, ctx: RequestContext) -> None:
         reservation = ctx.token_reservation
         if reservation is None:
             return
         ctx.token_reservation = None
-        if ctx.usage is not None:
-            self._tokens.reconcile(reservation, ctx.usage.total_tokens, self._clock())
-        elif not ctx.provider_may_have_received_request:
-            self._tokens.reconcile(reservation, 0, self._clock())
+        self._tokens.reconcile(reservation, settled_tokens(ctx, reservation), self._clock())
+
+
+def prepare_reservation(
+    key: KeyRecord, request: ChatRequest
+) -> tuple[TokenReservation, ChatRequest] | None:
+    """Estimate and cap a request before either limiter reserves its tokens."""
+    tpm = key.tpm
+    if tpm is None or tpm <= 0:
+        return None
+    prompt = request.model_dump_json(include=_PROMPT_FIELDS, exclude_none=True)
+    input_tokens = (len(prompt.encode("utf-8")) + 3) // 4
+    choices = request.n or 1
+    requested_cap = request.max_completion_tokens or request.max_tokens
+    cap = (
+        requested_cap
+        if requested_cap is not None
+        else min(_DEFAULT_OUTPUT_CAP, (tpm - input_tokens) // choices)
+    )
+    tokens = input_tokens + cap * choices
+    if cap < 1 or tokens > tpm:
+        raise PrismError(
+            ErrorKind.INVALID_REQUEST,
+            "This request's token reservation exceeds the virtual key's TPM capacity. "
+            "Reduce the input size, output cap, or number of choices.",
+        )
+    if requested_cap is None:
+        request = request.model_copy(update={"max_completion_tokens": cap})
+    return TokenReservation(key.id, tpm, tokens), request
+
+
+def settled_tokens(ctx: RequestContext, reservation: TokenReservation) -> int:
+    if ctx.usage is not None:
+        return ctx.usage.total_tokens
+    return reservation.tokens if ctx.provider_may_have_received_request else 0

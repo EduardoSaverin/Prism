@@ -14,6 +14,7 @@ from typing import Any
 
 class ErrorKind(StrEnum):
     RATE_LIMITED = "rate_limited"
+    RATE_LIMIT_UNAVAILABLE = "rate_limit_unavailable"
     UPSTREAM_UNAVAILABLE = "upstream_unavailable"
     INVALID_REQUEST = "invalid_request"
     AUTH_FAILED = "auth_failed"
@@ -40,6 +41,9 @@ class ErrorPolicy:
 
 POLICIES: dict[ErrorKind, ErrorPolicy] = {
     ErrorKind.RATE_LIMITED: ErrorPolicy(True, True, 429, "rate_limit_error", "rate_limited"),
+    ErrorKind.RATE_LIMIT_UNAVAILABLE: ErrorPolicy(
+        False, False, 503, "server_error", "rate_limit_unavailable"
+    ),
     ErrorKind.UPSTREAM_UNAVAILABLE: ErrorPolicy(
         True, True, 502, "upstream_error", "upstream_unavailable"
     ),

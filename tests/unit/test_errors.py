@@ -4,6 +4,7 @@ from prism.core.errors import GENERIC_UPSTREAM_MESSAGE, POLICIES, ErrorKind, Pri
 
 TABLE = [
     (ErrorKind.RATE_LIMITED, True, True, 429, "rate_limited"),
+    (ErrorKind.RATE_LIMIT_UNAVAILABLE, False, False, 503, "rate_limit_unavailable"),
     (ErrorKind.UPSTREAM_UNAVAILABLE, True, True, 502, "upstream_unavailable"),
     (ErrorKind.INVALID_REQUEST, False, False, 400, "invalid_request"),
     (ErrorKind.AUTH_FAILED, False, True, 502, "upstream_auth_failed"),

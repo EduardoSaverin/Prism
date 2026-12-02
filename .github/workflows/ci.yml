@@ -41,6 +41,15 @@ jobs:
     name: Tests and quickstart
     runs-on: ubuntu-latest
     services:
+      redis:
+        image: redis:7-alpine
+        ports:
+          - 6379:6379
+        options: >-
+          --health-cmd "redis-cli ping"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 15
       postgres:
         image: postgres:16-alpine
         env:
@@ -56,6 +65,7 @@ jobs:
           --health-retries 15
     env:
       PRISM_TEST_POSTGRES_URL: postgresql+asyncpg://prism:prism@localhost:5432/prism_test
+      PRISM_TEST_REDIS_URL: redis://localhost:6379
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5

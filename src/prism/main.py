@@ -20,7 +20,7 @@ from prism.core.errors import ErrorKind, PrismError
 from prism.core.gateway import Gateway
 from prism.core.governance.budgets import BudgetTracker
 from prism.core.governance.keys import Authenticator, InMemoryKeyCache, KeyCache
-from prism.core.governance.rate_limits import InMemoryRateLimiter
+from prism.core.governance.rate_limits import InMemoryRateLimiter, RateLimiter
 from prism.core.usage.batching import BatchingUsageRecorder
 from prism.providers.registry import build_gateway
 
@@ -47,6 +47,7 @@ class Governance:
     authenticator: Authenticator
     services: Sequence[Service] = field(default_factory=lambda: [])
     budgets: BudgetTracker | None = None
+    rate_limiter: RateLimiter = field(default_factory=InMemoryRateLimiter)
 
 
 @dataclass
@@ -87,20 +88,27 @@ def build_governance(environ: Mapping[str, str], database: Database) -> Governan
 
     # Redis or InMemory Cache
     cache: KeyCache
+    rate_limiter: RateLimiter
     redis_url = environ.get("PRISM_REDIS_URL")
     if redis_url:
         from prism.store.redis_cache import RedisKeyCache, connect
+        from prism.store.redis_rate_limits import RedisRateLimiter
 
-        cache = RedisKeyCache(connect(redis_url))
+        client = connect(redis_url)
+        cache = RedisKeyCache(client)
+        rate_limiter = RedisRateLimiter(client)
         services.append(cache)
     else:
         cache = InMemoryKeyCache()
+        rate_limiter = InMemoryRateLimiter()
 
     # Started and stopped by create_app's lifespan, like every Service.
     services.append(KeyChangeWatcher(SqlKeyChangeSource(sessions), cache))
     budgets = BudgetTracker(SqlBudgetStore(sessions))
     services.append(budgets)
-    return Governance(Authenticator(SqlKeyLookup(sessions), cache, pepper), services, budgets)
+    return Governance(
+        Authenticator(SqlKeyLookup(sessions), cache, pepper), services, budgets, rate_limiter
+    )
 
 
 def build_usage_recorder(database: Database) -> BatchingUsageRecorder:
@@ -151,7 +159,7 @@ def create_app(
     app.state.gateway = gateway
     app.state.authenticator = governance.authenticator if governance else None
     app.state.budgets = governance.budgets if governance else None
-    app.state.rate_limiter = InMemoryRateLimiter()
+    app.state.rate_limiter = governance.rate_limiter if governance else InMemoryRateLimiter()
     app.state.usage = usage
     app.state.auth_disabled = auth_disabled
 
