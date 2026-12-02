@@ -259,8 +259,9 @@ If the request omits a cap, Prism sends a cap of up to 1,024 output tokens per
 choice, reduced to fit the full bucket. A temporary shortage returns HTTP 429
 with `Retry-After`. A reservation bigger than a full bucket returns HTTP 400.
 Prism adjusts the reservation to reported usage at completion, including at the
-end of a stream. After an upstream attempt with missing usage, Prism keeps
-the original reservation.
+end of a stream. With missing usage, Prism refunds the reservation when every
+attempt is known to have failed before sending. If any attempt may have reached
+a provider, Prism keeps the reservation.
 
 Revoking a key takes effect within about 2 seconds: every instance checks the database for changed keys every 2 seconds. With `PRISM_REDIS_URL` set, Redis is a cache shared by all instances, and `prism keys revoke` removes the key from it, so it stops working at once. See [ADR 0008](docs/adr/0008-virtual-keys.md).
 

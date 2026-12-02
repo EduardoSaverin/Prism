@@ -18,7 +18,7 @@ from typing import Any, cast
 
 import httpx
 
-from prism.core.errors import ErrorKind
+from prism.core.errors import ErrorKind, RequestNotSentError
 
 MAX_ERROR_MESSAGE_CHARS = 500
 
@@ -67,6 +67,14 @@ class UpstreamConnectionError(UpstreamError):
     """The connection failed or dropped before the answer was complete."""
 
 
+class _PreSendTimeout(UpstreamTimeoutError, RequestNotSentError):
+    """The client timed out acquiring or establishing a connection."""
+
+
+class _PreSendConnectionError(UpstreamConnectionError, RequestNotSentError):
+    """The client failed to establish a connection."""
+
+
 class ContentBlockedError(UpstreamError):
     """The provider refused the request or the answer on safety grounds."""
 
@@ -83,8 +91,8 @@ class UpstreamProtocolError(UpstreamError):
     """The provider sent something Prism could not understand."""
 
 
-class UnsupportedRequestError(UpstreamError):
-    """The request asks for something this provider cannot do."""
+class UnsupportedRequestError(UpstreamError, RequestNotSentError):
+    """The adapter rejected the payload before sending it."""
 
 
 def classify_status(status: int) -> ErrorKind:
@@ -243,6 +251,10 @@ class HTTPAdapter:
         url = self._url(path_or_url)
         try:
             response = await self.client.post(url, json=payload, headers=dict(headers))
+        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise _PreSendTimeout(f"timed out calling {self.name}") from exc
+        except httpx.ConnectError as exc:
+            raise _PreSendConnectionError(f"could not reach {self.name}: {exc}") from exc
         except httpx.TimeoutException as exc:
             raise UpstreamTimeoutError(f"timed out calling {self.name}") from exc
         except httpx.TransportError as exc:
@@ -269,6 +281,10 @@ class HTTPAdapter:
                     text = (await response.aread()).decode("utf-8", errors="replace")
                     raise self.error_from_response(response.status_code, response.headers, text)
                 yield self._guarded(iter_sse(response.aiter_lines()))
+        except (httpx.ConnectTimeout, httpx.PoolTimeout) as exc:
+            raise _PreSendTimeout(f"timed out streaming from {self.name}") from exc
+        except httpx.ConnectError as exc:
+            raise _PreSendConnectionError(f"stream from {self.name} failed: {exc}") from exc
         except httpx.TimeoutException as exc:
             raise UpstreamTimeoutError(f"timed out streaming from {self.name}") from exc
         except httpx.TransportError as exc:

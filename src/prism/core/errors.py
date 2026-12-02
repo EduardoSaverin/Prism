@@ -77,6 +77,10 @@ def policy_for(kind: ErrorKind) -> ErrorPolicy:
     return POLICIES[kind]
 
 
+class RequestNotSentError(Exception):
+    """An adapter can confirm that this attempt did not send an upstream request."""
+
+
 class PrismError(Exception):
     """An error with a kind, so the gateway knows what to do with it."""
 

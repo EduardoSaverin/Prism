@@ -21,7 +21,7 @@ from typing import TypeVar
 
 from prism.config import PrismConfig, RouteConfig
 from prism.core.context import RequestContext
-from prism.core.errors import ErrorKind, PrismError
+from prism.core.errors import ErrorKind, PrismError, RequestNotSentError
 from prism.core.keys import KeyPool, NoUsableKeyError, key_id
 from prism.core.policies.base import RoutingPolicy
 from prism.core.policies.latency import LatencyTracker
@@ -295,9 +295,12 @@ class Gateway:
                 try:
                     result = await call(adapter, target, key)
                 except asyncio.CancelledError:
+                    ctx.provider_may_have_received_request = True
                     breaker.release()
                     raise
                 except Exception as exc:
+                    if not isinstance(exc, RequestNotSentError):
+                        ctx.provider_may_have_received_request = True
                     error = self._to_prism_error(adapter, exc, target)
                     attempts.record(error)
                     self._after_failure(error, breaker, pool, key, target)
@@ -316,6 +319,7 @@ class Gateway:
                     await self.sleep(self._retry_delay(error, retry, base_s))
                     continue
                 else:
+                    ctx.provider_may_have_received_request = True
                     ctx.metadata["upstream_latency_s"] = self.clock() - started
                     return result, target, attempts.count
 

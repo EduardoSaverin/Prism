@@ -26,6 +26,7 @@ class ProviderAdapter(Protocol):
         """Send one request and return the full answer.
 
         Raise any exception on failure. The router calls classify_error on it.
+        Use RequestNotSentError for failures known to precede sending.
         """
         ...
 

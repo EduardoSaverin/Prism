@@ -30,8 +30,8 @@ def test_tpm_reserves_in_flight_tokens_and_applies_actual_overage() -> None:
         limiter.reserve(key, _request(1))
 
 
-@pytest.mark.parametrize("attempt", [0, 1])
-def test_missing_usage_keeps_reservation_only_if_provider_was_attempted(attempt: int) -> None:
+@pytest.mark.parametrize("may_have_sent", [False, True])
+def test_missing_usage_keeps_reservation_when_delivery_is_possible(may_have_sent: bool) -> None:
     limiter = InMemoryRateLimiter(clock=lambda: 0)
     key = KeyRecord(id="key", team_id="team", tpm=70)
     first = _request()
@@ -40,10 +40,11 @@ def test_missing_usage_keeps_reservation_only_if_provider_was_attempted(attempt:
     assert 0 < first.request.max_completion_tokens < 70
     assert first.token_reservation
     assert first.token_reservation.tokens == 70
-    first.attempt = attempt
+    first.attempt = 1
+    first.provider_may_have_received_request = may_have_sent
     limiter.settle(first)
 
-    if attempt:
+    if may_have_sent:
         with pytest.raises(PrismError, match="token rate limit"):
             limiter.reserve(key, _request())
     else:

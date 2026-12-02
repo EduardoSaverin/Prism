@@ -35,6 +35,8 @@ class RequestContext:
     metadata: dict[str, Any] = field(default_factory=lambda: {})
 
     token_reservation: TokenReservation | None = None
+    # Once set, later attempts cannot rule out usage from an earlier attempt.
+    provider_may_have_received_request: bool = False
 
     def elapsed_s(self) -> float:
         return time.monotonic() - self.started_at

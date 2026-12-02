@@ -4,8 +4,13 @@ from pathlib import Path
 import httpx
 import pytest
 
+from prism.config import parse_config
 from prism.core.governance.rate_limits import InMemoryRateLimiter
 from prism.main import build_governance, connect_database, create_app
+from prism.providers.anthropic import AnthropicAdapter
+from prism.providers.base import ProviderAdapter
+from prism.providers.openai_compat import OpenAICompatAdapter
+from prism.providers.registry import PRESETS, build_gateway
 from prism.store.key_admin import create_key
 from prism.store.migrate import upgrade
 from prism.store.team_admin import create_team
@@ -133,3 +138,72 @@ async def test_tpm_blocks_with_rpm_remaining_and_refunds_unused_tokens(
             await client.post("/v1/chat/completions", json=body, headers=headers)
         ).status_code == 200
         assert len(provider.calls) == 3
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [("validation", 400), ("connection", 502), ("timeout", 504), ("timeout_then_validation", 400)],
+)
+async def test_tpm_refund_depends_on_whether_any_attempt_may_have_sent(
+    tmp_path: Path, stream: bool, failure: str, expected_status: int
+) -> None:
+    url = f"sqlite+aiosqlite:///{tmp_path / 'tpm-failures.db'}"
+    upgrade(url)
+    pepper = "p" * 32
+    env = {"PRISM_DATABASE_URL": url, "PRISM_KEY_PEPPER": pepper}
+    database = connect_database(env)
+    await create_team(database.sessions, "ml")
+    key = await create_key(database.sessions, pepper=pepper, team_name="ml", name="app", tpm=70)
+    providers = ["a", "b"] if failure == "timeout_then_validation" else ["b"]
+    config = parse_config(
+        config_for(providers, [route("chat", *providers, retry={"max_retries": 0})])
+    )
+    transport_calls: list[str] = []
+
+    def fail_transport(request: httpx.Request) -> httpx.Response:
+        transport_calls.append(request.url.path)
+        if failure == "connection":
+            raise httpx.ConnectError("connection refused", request=request)
+        raise httpx.ReadTimeout("timed out waiting for provider", request=request)
+
+    body = {
+        "model": "chat",
+        "messages": [{"role": "user", "content": "hi"}],
+        "n": 1 if failure in {"connection", "timeout"} else 2,
+        "stream": stream,
+    }
+    headers = {"Authorization": f"Bearer {key.secret}"}
+    async with httpx.AsyncClient(transport=httpx.MockTransport(fail_transport)) as upstream:
+        adapters: dict[str, ProviderAdapter] = {
+            "a": OpenAICompatAdapter("a", PRESETS[config.providers[0].kind], client=upstream),
+            "b": AnthropicAdapter("b", client=upstream),
+        }
+        gateway = build_gateway(config, env, adapter_factory=lambda provider: adapters[provider.id])
+        app = create_app(
+            config, gateway=gateway, governance=build_governance(env, database), database=database
+        )
+        app.state.rate_limiter = InMemoryRateLimiter(clock=lambda: 0)
+        async with (
+            app.router.lifespan_context(app),
+            httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client,
+        ):
+            first = await client.post("/v1/chat/completions", json=body, headers=headers)
+            assert first.status_code == expected_status
+            first_calls = 0 if failure == "validation" else 1
+            assert len(transport_calls) == first_calls
+            second = await client.post(
+                "/v1/chat/completions", json={**body, "n": 1}, headers=headers
+            )
+            if failure == "validation":
+                assert second.status_code == 504
+                assert len(transport_calls) == first_calls + 1
+            elif failure == "connection":
+                assert second.status_code == 502
+                assert len(transport_calls) == first_calls + 1
+            else:
+                assert second.status_code == 429
+                assert "token rate limit" in second.json()["error"]["message"]
+                assert len(transport_calls) == first_calls

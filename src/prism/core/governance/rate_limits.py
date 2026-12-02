@@ -129,5 +129,5 @@ class InMemoryRateLimiter:
         ctx.token_reservation = None
         if ctx.usage is not None:
             self._tokens.reconcile(reservation, ctx.usage.total_tokens, self._clock())
-        elif ctx.attempt == 0:
+        elif not ctx.provider_may_have_received_request:
             self._tokens.reconcile(reservation, 0, self._clock())
