@@ -2,6 +2,9 @@
 
 Status: accepted
 
+[ADR 0014](0014-compose-routing-policies.md) proposes nested routes and upstream
+quota ownership at the key, account, or model level.
+
 ## Context
 
 Keys belong to a provider, and Prism builds one key pool per provider. Every
@@ -19,8 +22,8 @@ depends on. The PRD defines a target as a provider, a model and a key pool.
   names one twice, or names any key for a provider that has none.
 - There is still **one pool per provider**. `KeyPool.pick(allowed)` chooses only
   among the allowed keys. Health stays shared: a key disabled after a 401, or
-  resting after a 429, is unavailable to every target. Rate limits and quotas
-  belong to the key at the provider, so this is correct.
+  resting after a 429, is unavailable to every target. This records health at
+  the credential level. Provider quotas can apply to wider scopes.
 - A key id is `<provider>/<env>`, made by `prism.core.keys.key_id`, so the pool
   and the gateway agree on it.
 - When none of a target's keys is usable, the target is skipped like any other

@@ -2,6 +2,9 @@
 
 Status: accepted
 
+[ADR 0015](0015-reserve-spend-before-provider-attempts.md) proposes a reservation
+mode for strict budgets. The existing spend check remains the deployed behavior.
+
 ## Context
 
 Budgets and rate limits need counters that change on every request. Prism runs

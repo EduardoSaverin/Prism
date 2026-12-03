@@ -16,11 +16,17 @@ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from prism.api.usage import record_usage
 from prism.core.context import RequestContext
 from prism.core.errors import ErrorKind, PrismError
-from prism.core.gateway import Gateway
+from prism.core.gateway import Gateway, RouteRuntime
 from prism.core.governance.budgets import BudgetTracker
 from prism.core.governance.keys import Authenticator, KeyRecord
 from prism.core.governance.rate_limits import RateLimiter
-from prism.core.types import ChatChunk, ChatRequest, Target
+from prism.core.response_cache import (
+    ResponseCache,
+    cache_skip_reason,
+    cacheable_response,
+    exact_cache_key,
+)
+from prism.core.types import ChatChunk, ChatRequest, ChatResponse, Target
 
 log = logging.getLogger(__name__)
 
@@ -73,8 +79,12 @@ def get_gateway(request: Request) -> Gateway:
 router = APIRouter(prefix="/v1", tags=["OpenAI"], dependencies=[Depends(require_virtual_key)])
 
 
-def _headers(rid: str, target: Target | None) -> dict[str, str]:
-    headers = {"x-prism-request-id": rid, "x-prism-cache": "miss" if target else "hit"}
+def _headers(rid: str, target: Target | None, *, cache_reason: str) -> dict[str, str]:
+    headers = {
+        "x-prism-request-id": rid,
+        "x-prism-cache": "miss" if target else "hit",
+        "x-prism-cache-reason": cache_reason,
+    }
     if target is not None:
         headers["x-prism-provider"] = target.provider_id
         headers["x-prism-model"] = target.model
@@ -101,32 +111,59 @@ async def chat_completions(
 
     budgets: BudgetTracker | None = request.app.state.budgets
     rate_limiter: RateLimiter = request.app.state.rate_limiter
+    cache: ResponseCache = request.app.state.response_cache
+    cache_entry: tuple[str, int] | None = None
+    cache_reason = "plugin"
+    bypass_cache = request.headers.get("x-prism-cache-bypass") == "1"
+
+    async def before_provider(route: RouteRuntime) -> ChatResponse | None:
+        nonlocal cache_entry, cache_reason
+        skip = "bypass" if bypass_cache else cache_skip_reason(ctx, route.config)
+        if skip is not None:
+            cache_reason = skip
+        elif key is not None:
+            digest = exact_cache_key(ctx, route.cache_namespace, tpm=key.tpm)
+            cached = await cache.get(digest)
+            if cached is not None:
+                cache_reason = "exact_match"
+                return cached
+            cache_reason = "no_match"
+            cache_entry = (digest, route.config.cache.ttl_s)
+        if key is not None:
+            await rate_limiter.reserve(key, ctx)
+        return None
+
     try:
         if key is not None:
             await rate_limiter.consume(key)
         if budgets is not None:
             await budgets.admit(ctx)
-        if key is not None:
-            await rate_limiter.reserve(key, ctx)
         if body.stream:
+            if key is not None:
+                await rate_limiter.reserve(key, ctx)
             stream = await gateway.stream(ctx.request, ctx)
             headers = {
-                **_headers(rid, stream.target),
+                **_headers(
+                    rid, stream.target, cache_reason="streaming" if stream.target else "plugin"
+                ),
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             }
             return StreamingResponse(
                 _sse(stream.chunks, request, ctx), media_type="text/event-stream", headers=headers
             )
-        result = await gateway.chat(ctx.request, ctx)
+        result = await gateway.chat(ctx.request, ctx, before_provider=before_provider)
     except BaseException as error:
         await record_usage(request, ctx, error)
         raise
 
     await record_usage(request, ctx, None)
+    if cache_entry is not None and cacheable_response(result.response):
+        digest, ttl_s = cache_entry
+        await cache.put(digest, result.response, ttl_s)
     return JSONResponse(
         result.response.model_dump(mode="json", exclude_none=True),
-        headers=_headers(rid, result.target),
+        headers=_headers(rid, result.target, cache_reason=cache_reason),
     )
 
 

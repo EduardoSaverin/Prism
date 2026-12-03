@@ -2,6 +2,9 @@
 
 Status: accepted
 
+[ADR 0016](0016-record-provider-attempts-and-version-pricing.md) proposes versioned
+pricing and per-attempt reporting on top of the existing usage sink.
+
 ## Context
 
 Budgets and reports need a cost for every request, and every request should

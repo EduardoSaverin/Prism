@@ -34,6 +34,7 @@ from prism.core.resilience import (
     Clock,
     backoff_delay,
 )
+from prism.core.response_cache import route_cache_namespace
 from prism.core.types import (
     ChatChunk,
     ChatRequest,
@@ -62,6 +63,7 @@ class RouteRuntime:
     config: RouteConfig
     targets: tuple[Target, ...]
     policy: RoutingPolicy
+    cache_namespace: str
 
 
 @dataclass
@@ -132,7 +134,7 @@ class Gateway:
             for t in route.targets
         )
         policy = make_policy(route.policy, tracker=self.tracker, rng=self.rng)
-        return RouteRuntime(route, targets, policy)
+        return RouteRuntime(route, targets, policy, route_cache_namespace(self.config, route))
 
     def route_names(self) -> list[str]:
         return list(self.routes)
@@ -152,11 +154,23 @@ class Gateway:
             )
         return route
 
-    async def chat(self, req: ChatRequest, ctx: RequestContext) -> CallResult:
+    async def chat(
+        self,
+        req: ChatRequest,
+        ctx: RequestContext,
+        *,
+        before_provider: Callable[[RouteRuntime], Awaitable[ChatResponse | None]] | None = None,
+    ) -> CallResult:
         route = self.resolve(req.model)
         short = await self._before(ctx)
         if short is not None:
             return CallResult(short, None, 0)
+        if before_provider is not None:
+            cached = await before_provider(route)
+            if cached is not None:
+                ctx.cache_hit = True
+                return CallResult(cached, None, 0)
+            req = ctx.request
 
         async def call(adapter: ProviderAdapter, target: Target, key: ResolvedKey | None):
             return await adapter.chat(req, target, key)

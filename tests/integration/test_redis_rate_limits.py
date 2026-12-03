@@ -1,5 +1,4 @@
 import asyncio
-import os
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
@@ -22,14 +21,6 @@ from prism.store.migrate import upgrade
 from prism.store.redis_rate_limits import RedisRateLimiter
 from prism.store.team_admin import create_team
 from tests.scripted import ScriptedAdapter, build, config_for, route
-
-
-@pytest.fixture
-def redis_url() -> str:
-    url = os.environ.get("PRISM_TEST_REDIS_URL")
-    if url is None:
-        pytest.skip("Set PRISM_TEST_REDIS_URL to run the Redis integration tests.")
-    return url
 
 
 @pytest.mark.parametrize("metric", ["rpm", "tpm"])

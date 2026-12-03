@@ -21,6 +21,7 @@ from prism.core.gateway import Gateway
 from prism.core.governance.budgets import BudgetTracker
 from prism.core.governance.keys import Authenticator, InMemoryKeyCache, KeyCache
 from prism.core.governance.rate_limits import InMemoryRateLimiter, RateLimiter
+from prism.core.response_cache import InMemoryResponseCache, ResponseCache
 from prism.core.usage.batching import BatchingUsageRecorder
 from prism.providers.registry import build_gateway
 
@@ -48,6 +49,7 @@ class Governance:
     services: Sequence[Service] = field(default_factory=lambda: [])
     budgets: BudgetTracker | None = None
     rate_limiter: RateLimiter = field(default_factory=InMemoryRateLimiter)
+    response_cache: ResponseCache = field(default_factory=InMemoryResponseCache)
 
 
 @dataclass
@@ -89,25 +91,33 @@ def build_governance(environ: Mapping[str, str], database: Database) -> Governan
     # Redis or InMemory Cache
     cache: KeyCache
     rate_limiter: RateLimiter
+    response_cache: ResponseCache
     redis_url = environ.get("PRISM_REDIS_URL")
     if redis_url:
         from prism.store.redis_cache import RedisKeyCache, connect
         from prism.store.redis_rate_limits import RedisRateLimiter
+        from prism.store.redis_response_cache import RedisResponseCache
 
         client = connect(redis_url)
         cache = RedisKeyCache(client)
         rate_limiter = RedisRateLimiter(client)
+        response_cache = RedisResponseCache(client)
         services.append(cache)
     else:
         cache = InMemoryKeyCache()
         rate_limiter = InMemoryRateLimiter()
+        response_cache = InMemoryResponseCache()
 
     # Started and stopped by create_app's lifespan, like every Service.
     services.append(KeyChangeWatcher(SqlKeyChangeSource(sessions), cache))
     budgets = BudgetTracker(SqlBudgetStore(sessions))
     services.append(budgets)
     return Governance(
-        Authenticator(SqlKeyLookup(sessions), cache, pepper), services, budgets, rate_limiter
+        Authenticator(SqlKeyLookup(sessions), cache, pepper),
+        services,
+        budgets,
+        rate_limiter,
+        response_cache,
     )
 
 
@@ -160,6 +170,7 @@ def create_app(
     app.state.authenticator = governance.authenticator if governance else None
     app.state.budgets = governance.budgets if governance else None
     app.state.rate_limiter = governance.rate_limiter if governance else InMemoryRateLimiter()
+    app.state.response_cache = governance.response_cache if governance else InMemoryResponseCache()
     app.state.usage = usage
     app.state.auth_disabled = auth_disabled
 

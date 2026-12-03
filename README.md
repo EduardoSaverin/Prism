@@ -175,7 +175,26 @@ Every provider also accepts `base_url` (to override the default) and `timeout_s`
 | `circuit_breaker.failure_threshold` | top level | `5` | Failures in a row before a target is skipped |
 | `circuit_breaker.cooldown_s` | top level | `30` | Time before a skipped target gets one probe request |
 
-A key that fails authentication is disabled. A rate-limited key rests for its `Retry-After`, and another key in the pool is used. Key health is shared: a target limited to some keys sees the same disabled and resting keys as every other target of that provider. When none of a target's keys is usable, the next target is tried. Streams fall back only before the first chunk; after that, a failure ends the stream with an error event. The route `cache` settings are accepted but have no effect yet.
+A key that fails authentication is disabled. A rate-limited key rests for its `Retry-After`, and another key in the pool is used. Key health is shared: a target limited to some keys sees the same disabled and resting keys as every other target of that provider. When none of a target's keys is usable, the next target is tried. Streams fall back only before the first chunk; after that, a failure ends the stream with an error event.
+
+### Exact response caching
+
+Set `cache.exact: true` on a route and use `cache.ttl_s` to set how long responses
+are reusable. The default is 300 seconds. The cache applies to authenticated,
+non-streaming chat. Prism scopes entries to the caller's team and route and
+hashes the normalized request. Tool requests and explicit temperatures above
+0.2 bypass the cache. Send `x-prism-cache-bypass: 1` to skip lookup and storage for a request.
+
+Prism checks RPM and hard budgets before looking up a cached response. A hit
+returns `x-prism-cache: hit` and records a usage event with zero provider tokens
+and spend. Redis shares responses across gateways when `PRISM_REDIS_URL` is set.
+Otherwise, each gateway caches up to 1,000 responses in memory. A change to the
+route or its upstream provider configuration stops reuse of older entries for
+that route. Those entries expire at their original TTL.
+
+Use `x-prism-cache-reason` to distinguish an exact hit (`exact_match`), an eligible
+miss (`no_match`), and requests skipped because caching was disabled, bypassed,
+or inapplicable. Redis read failures are logged and treated as misses.
 
 ### Prices
 
@@ -184,7 +203,7 @@ Each provider can list `prices` by model name, in US dollars per million input a
 - A model with no price costs $0. Prism logs one warning the first time it sees it. To silence the warning for a free local model, give it a price of `{ input: 0, output: 0 }`.
 - A response with no token usage gets no cost.
 - The cost is kept inside Prism for usage records and budgets. It is not sent to clients.
-- Answers served by a plugin, such as a future cache, cost nothing.
+- Answers served from the exact cache cost nothing.
 
 Prices change, so check each provider's pricing page. Prism never hard-codes them.
 
