@@ -2,145 +2,323 @@
 
 **Revision 0.3 · Draft for review**
 
-Prism gives application and platform teams one API for model traffic. Teams can choose how requests are routed, set limits before invoking providers, and see which targets were attempted, what the request cost, and why the gateway made each decision.
+## What we are building
 
-The next milestone is a gateway that can skip a quota-exhausted target, select and budget for an eligible alternative, use provider prompt caching, and explain the result in one request view. These capabilities apply whether the operator uses public providers, private inference endpoints, or both.
-
-This draft extends [revision 0.2](PRD.md). The [README](../README.md) describes the current product. Accepted [architecture decisions](adr/) govern implementation until they are amended. Requirements and targets in this document describe proposed behavior.
-
-## Users and scope
-
-| User | What Prism should let them do |
-| --- | --- |
-| Application developer | Use a supported SDK and a stable route name while switching models or providers behind it. |
-| AI or platform engineer | Combine routing strategies, preview policy changes, control reliability and cost, and diagnose a failed or expensive call. |
-| Team administrator | Provision scoped keys, limit spend and concurrency, and audit configuration and access changes. |
-| Infrastructure operator | Install, upgrade, and monitor the gateway with a documented single-node or replicated deployment. |
-
-The first release remains a deployable gateway with an admin API and dashboard. Providing hosted accounts, reselling provider credits, operating a managed multi-region network, and serving model weights are separate product decisions. Regional restrictions on outbound targets apply to the gateway regardless of deployment model.
-
-## Implementation baseline
-
-Prism already supports OpenAI-style chat, streaming, tool calls, and route listing. Nine named provider integrations and a generic OpenAI-compatible adapter cover hosted and local inference. A route currently selects from provider and model targets using priority, weighted, round-robin, or latency ordering. Latency ordering uses a process-local moving average. Provider-key pools, retries, fallbacks, circuit breakers, hashed team keys, per-key request and token limits, and shared team and key spend checks are implemented.
-
-The exact-response cache is implemented in the local working tree and is pending integration. Current hard budgets check recorded spend and charge reported usage after the call, so concurrent admissions can overshoot. Current pricing treats a missing price as zero with a warning. Usage reporting stores a request summary and attempt count. The admin API, live configuration, dashboard, and per-attempt traces are planned. [Current configuration and endpoints](../README.md#configuration) · [Budget decisions](adr/0009-budgets-and-shared-state.md) · [Pricing and usage decisions](adr/0010-pricing-and-usage-sinks.md)
-
-## Routing and reliability
-
-### R1. Route selection and policy composition
-
-The client's model field names the entry route. Operators configure a strategy on that route or import a preset. Existing routes retain their configured strategies, and an omitted strategy continues to use priority ordering. Composite scoring and prompt classification run when selected by the effective route or inherited from an explicitly configured preset. A direct provider target, where exposed, uses that target and still goes through the same access and spend checks.
-
-Prism must support ordered fallback, weighted load balancing, round robin, latency ranking, cost ordering, quota-aware eligibility, composite scoring, and prompt-based routing. Every strategy applies the same eligibility checks. Nested routes combine strategies. Presets distribute tested policy definitions.
-
-A route target may reference a provider model or another route. The parent chooses which child policy to try. The child applies its own strategy and can run its own fallback sequence within the parent request's remaining time and attempt budget. For example, **Route A** tries its primary model and then **Route B**, which orders two other providers by latency. A separate **Route C** can use A and B as targets. A reference from A to B and back to A is a cycle and must fail validation.
-
-Validate missing references, cycles, and configured depth and expansion limits before activation. Allow a shared child to be referenced by different parents. If a provider target is reached twice through different branches, reuse its attempt history and apply the same retry allowance across both paths. Permit reference-only children that do not appear as client routes. Apply the caller's effective model, capability, provider, and region policy to every leaf, including nested fallbacks and classifier requests. A parent route must never broaden those permissions.
-
-### R2. Eligibility, quotas and failover
-
-Filter on endpoint capability, explicit policy, provider-key health, circuit state, and available upstream quota before ordering eligible targets. Model quota ownership at the provider account, key, or model level as appropriate. Two credentials sharing one allowance must debit the same counter. Use provider reset and remaining-quota signals where supported. Start with one provider whose quota and reset semantics are documented.
-
-Add a request-wide deadline and attempt budget that nested routes and retries share. Respect retry hints within the remaining deadline. Release resources on cancel and keep fallback before the first event committed to the client. After that event, finish with the appropriate stream error and track partial usage. Record the outcome, timing, and potential cost of each attempt, including requests that may have reached a provider before a network failure.
-
-### R3. Live ranking by latency, cost and reliability
-
-The gateway must use the score to order upstream attempts. The dashboard and preview show the inputs, ranking, and exclusion reasons. Collect recent latency and provider-caused success by provider, model, and operation. Treat time to first token and generation speed as separate observations for streaming, and account for request size when sufficient samples are available. Exclude invalid client requests from provider failure rates. Define how cold, stale, or sparse signals affect rankings and keep the fallback order reproducible from the policy version and inputs.
-
-Estimate the cost of this request from its input size, expected output, and versioned provider prices. Incorporate expected cache discounts when there is credible evidence. Keep the ranking estimate distinct from the conservative estimate used for budget admission. Configure independent speed, cost, and reliability weights, with named presets for common trade-offs. A zero weight ignores that signal. Keep hard constraints, such as quota and data policy, ahead of scoring.
-
-An initial scoring candidate is the following weighted product. The lowest score ranks first. The routing ADR must specify normalization, handling of explicit zero prices and near-zero success, and stable tie-breaking. Missing prices and insufficient data must be visible in the trace. The formula and default weights are design choices to validate with replay before broad rollout.
-
-```text
-score = latency^speed_weight × estimated_cost^cost_weight
-        × (1 / success_rate)^reliability_weight
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: Planned provider request flow
+    accDescr: An app calls a stable Prism route. Prism finds an eligible provider, reserves budget, sends the call, and reports the result and cost.
+    App["App calls<br/>support-chat"] --> Pick{"Eligible provider<br/>on the configured route?"}
+    Pick -->|Yes| Budget["Reserve budget for the attempt"]
+    Pick -->|No| Reject["Return an error"]
+    Budget -->|Confirmed| Provider["Send the provider request"]
+    Budget -->|Denied or unconfirmed| Block["Block this attempt"]
+    Provider --> Reply["Return the reply<br/>Show the route decision and cost"]
 ```
 
-| Illustrative candidate | Recent latency | Estimated cost | Recent success | Score with each weight set to 1 |
-| --- | ---: | ---: | ---: | ---: |
-| Target A | 0.40 s | $0.004 | 95% | 0.001684 |
-| Target B | 0.60 s | $0.002 | 99% | 0.001212 |
+Prism is one gateway for apps that use several AI providers. An app calls a stable name such as `support-chat`. Prism picks an allowed model, checks the limits before sending the request, and records what happened. The team can change the providers behind that name without changing the app.
 
-The gateway tries B first. A remains a fallback if eligible. With a zero cost weight, A moves ahead under the same observations. Unpinned requests can use new health observations without a configuration change or application deployment.
+The team configures which providers a route can use and how to choose among them. If a provider on that route runs out of quota, Prism automatically tries the next eligible provider under that policy. Prism reserves enough budget before sending the call and shows why it chose the provider, what the call cost, and any savings from prompt caching. If the route has no eligible alternative, Prism returns an error.
 
-### R4. Classify the first user message and reuse the decision
+The release covers a gateway that teams can run themselves, with an admin API and dashboard. A hosted service, credit billing, a managed network across regions, and running the models themselves are separate decisions. Teams can still control which provider regions their gateway may use.
 
-For an opt-in prompt-based route, classify the first user message of a new conversation against operator-defined labels. Each label leads to a model or child route. A short request and a long initial brief follow the same rule. The selected destination may run its own latency, cost, or fallback policy. Below the configured confidence threshold, on classifier errors, or when the message exceeds its supported input limit, use a deterministic fallback.
+The linked architecture decision records (ADRs) explain how Prism plans to implement each feature.
 
-Accept a stable conversation identifier. Scope the stored choice to the caller's authorized tenant, route, and policy version, and give it a configurable expiry. With a valid choice, subsequent turns reuse the destination without re-running the classifier. A lost or absent session identifier provides no affinity guarantee. Apply current access and eligibility on every turn and fall back when a pinned target becomes unavailable. Include classifier failure, latency, estimated cost, and billed usage in the parent request trace and budget. Test task quality and cost on labeled workloads ahead of enabling this strategy by default on any preset.
+## What is already working
 
-### R5. Versioned routing presets
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: What Prism supports today
+    accDescr: Prism provides a chat API, routes to hosted and private providers, and applies key, spend, rate-limit and cache controls.
+    Prism["Prism today"] --> API["Chat and models API<br/>Streaming and tool calls"]
+    Prism --> Routing["Hosted and private providers<br/>Routing, retries and failover"]
+    Prism --> Controls["Team keys and rate limits<br/>Spend checks and exact cache"]
+```
 
-Ship maintained presets for common workloads as versioned definitions that operators can inspect, install, customize, and pin. Give each installed route a stable application-facing name. Show which targets and strategies a new preset version changes and allow a preview before promotion. Define whether administrators accept updates manually or opt into an update channel. An invalid update keeps the last valid definition in service. The gateway can run with installed presets and no external catalog connection.
+Prism supports OpenAI-style chat, streaming, tool calls, and model listing. It can use hosted and private providers, retry failed requests, switch to another provider, and skip a target that has repeatedly failed. Routes can try targets in order, split traffic by weight, rotate through targets, or prefer targets with faster recent responses.
 
-## Spend control and caching
-
-### G1. Hierarchical spend, pricing and concurrency
-
-Support hard and soft limits for organizations, teams or projects, users or service accounts, and keys. Preserve existing budget periods. Document which policies apply at each level and the precedence of the most restrictive rule. Support audited live changes and configurable notifications with delivery status, deduplication, and signed webhooks.
-
-Before a governed upstream attempt, atomically reserve a bounded amount across every applicable hard budget. Account for any classifier, retry, and fallback that can incur a charge. Release a reservation only when the attempt's state and the provider's reporting permit it. Settle using reported usage and the version of pricing used for the attempt. Make reservations, settlement, and recovery idempotent. Handle cancellation, absent usage, provider receipt uncertainty, worker crashes, and period rollover explicitly. A strict policy must refuse an attempt when a safe bound or the coordination state is unavailable. Expose settled spend, reserved amounts, and usage awaiting reconciliation.
-
-Version provider, model, tier, and operation prices. Distinguish explicitly free targets from unpriced ones. Account for cache reads and writes and provider-specific token or other usage categories where reported. Prevent unpriced targets from passing strict admission solely because they currently appear free. Update the pricing and budget ADRs before changing default behavior. Keep the enforcement ledger independent of the best-effort analytics sink and surface reporting gaps.
-
-Keep per-key request and token rate limits. Add configurable limits on simultaneous requests at applicable scopes, covering the full request and stream lifetime. Return the slot on completion or cancellation and recover abandoned slots after a worker fault. Document the difference between client concurrency, per-key rate limits, provider quotas, and spend limits. Document which distributed controls may degrade to local enforcement. Strict limits require shared state across replicas.
-
-### C1. Exact-response caching
-
-Integrate the existing opt-in cache for eligible authenticated, non-streaming chat. Preserve team and route isolation, expiry, tool-call exclusions, and rate and budget checks. Add a cache namespace tied to the effective route and response-affecting configuration, a bypass, and a clear hit or miss reason. Verify behavior against a real Redis instance, including sharing, expiry, and failure fallback. A hit should record that no provider request was sent and no provider spend accrued.
-
-### C2. Provider prompt caching
-
-Support provider-specific cache controls and automatic prefix reuse where available. Start with Anthropic and an OpenAI-compatible path with cache usage reporting. A conversation can reuse a stable prefix while its new turn generates a fresh answer. Preserve explicit controls, measure cached and uncached input and cache-write charges, and expose separate metrics for response-cache hits and provider prefix reuse. Test streaming, tool definitions, session affinity, and fallback behavior. Respect upstream cache policy and the operator's separate rules for storing response content inside Prism.
-
-Consider semantic response reuse after prefix caching. Require opt-in, tenant and route isolation, scoped invalidation, and a workload evaluation of incorrect matches and stale answers before release.
-
-## API and provider coverage
-
-| Priority | Requirements |
-| --- | --- |
-| Current compatibility | Preserve `/v1/chat/completions` and `/v1/models` behavior, existing route naming, streaming semantics, and supported tools. |
-| Core API expansion | Add Anthropic Messages (`/v1/messages`) and OpenAI Responses (`/v1/responses`), including SDK-compatible streaming, tool events, errors, cancellation, and usage. Add `/v1/embeddings` as the next operation and verify vector dimensions and billing. |
-| Provider expansion | Maintain a versioned catalog of aliases, endpoint and model capabilities, context limits, prices, regions, and cache support. Prioritize Bedrock, Vertex AI, and Azure where they provide independent capacity and enterprise credentials. Keep private OpenAI-compatible endpoints first-class. |
-| Later workloads | Add image and document inputs first, then audio, image generation and editing, other modalities, and provider-specific tools according to tested use cases. |
-
-Maintain an adapter and SDK contract matrix across operations, including structured outputs, reasoning, request translation, and streaming. Validate required route capabilities before invoking providers. Expand quickstarts for supported SDKs and coding tools as their compatibility checks pass.
-
-## Administration, observability and security
-
-| Area | Requirements |
-| --- | --- |
-| Request inspection | Add OpenTelemetry per-attempt spans, structured logs, Prometheus metrics, and request lookup by ID. Show policy version, signal age, candidate exclusions, attempt order, time to first token, token and cache usage, and estimated, settled, or unknown cost. Add team, key, application, user, and session views, then tool analytics and export. Keep payload capture off by default. |
-| Control plane | Ship authenticated read access to usage and budgets first. Add audited writes for keys, budgets, routes, presets, and price versions. Validate complete snapshots, activate and roll them back atomically, and expose the active version on each replica. Keep in-flight requests on a consistent routing snapshot while enforcing revocation and the current request's security policy. |
-| Identity and governance | Separate gateway keys from admin privileges. Add scoped service accounts, role-based access, OIDC, audit history, and inherited allowlists for models, operations, and provider regions. Assess directory sync, SAML, and network restrictions in the enterprise milestone. |
-| Privacy and credentials | Add policy-driven retention, purge controls, opt-in payload inspection, guardrails for personally identifiable information and secrets, and auditable provider-credential rotation. Keep secrets out of config snapshots, traces, and exports. Treat gateway data handling and upstream retention or residency as separate controls. |
-| Prompts and MCP | Add versioned prompt templates once config activation and rollback are reliable. Treat MCP as a separate milestone with server registration, scoped tool authorization, credential references, and per-call telemetry and audit. |
-| Deployment | Publish Docker and Compose early, retain SQLite for single-node operation, and test PostgreSQL and Redis for replicated operation. Add Helm, backup and restore, upgrade and rollback checks, and operational docs before general availability. |
+Team keys, request and token limits, spend tracking, and exact-response caching are in the code. The current spend check looks at recorded spend. Two requests can still start before either records its charge. Usage records include the last target and the number of attempts. Traces for individual attempts, a dashboard, and live configuration are planned. [Current behavior and setup](../README.md) · [Original PRD](PRD.md)
 
 ## Milestones and release gates
 
-| Milestone | Build | Exit criteria |
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: Prism v0.3 release milestones
+    accDescr: Make each attempt visible first, then improve routing and spend control, expand APIs and live configuration, and add controls for more teams and workloads.
+    A["A. See what happened<br/>Inspect attempts and cost"]
+    B["B. Route and budget<br/>Fall back within limits"]
+    C["C. APIs and live config<br/>Apply and undo changes"]
+    D["D. More workloads<br/>Check access and retention"]
+    A --> B --> C --> D
+```
+
+| Order | What we build | How we know it works |
 | --- | --- | --- |
-| **A · Observable gateway** | Integrate the exact cache and add per-attempt traces, a read-only usage and budget API, and a minimal Compose deployment. | An operator can start Prism from a clean environment, exercise a cache miss and hit, and inspect attempts, outcomes, and cost. Run SQLite plus real PostgreSQL and Redis integration tests for the supported topologies. |
-| **B · Routing and cost** | Implement quota-aware eligibility, nested routes, composite ranking, versioned prices, hard-budget reservations, concurrency, and provider prompt caching. Add a focused request inspector and policy preview. | Two replicas near a hard cap admit only covered attempts. A quota-exhausted target is skipped. An eligible fallback uses a cached prefix and a trace explains the ranked choice, attempts, and reconciled cost. |
-| **C · Control plane and API compatibility** | Add atomic config activation, rollback, maintained presets, Anthropic Messages, OpenAI Responses, embeddings, and additional cloud providers. | Older config and clients remain usable. New SDK contract suites pass. An operator can preview, activate, and roll back a preset or route change across replicas. |
-| **D · Broader coverage** | Add session-pinned classification, richer analytics, enterprise identity and policy, retention controls, and guardrails. Schedule MCP, prompt templates, and additional modalities as follow-on work. | Labeled workloads show which intents benefit from classification. Authorization tests cover inherited restrictions at each call boundary. Operators can audit policy changes and verify retention across logs, traces, caches, and stores. |
+| **A. See what happened** | Finish integrating the exact cache. Add a trace for each provider attempt, a read-only usage and budget API, and a basic Docker Compose setup. | Start from a clean environment, make a cache miss and a hit, and see the attempts and cost. Run tests on SQLite and on real PostgreSQL and Redis. |
+| **B. Route smarter and control spend** | Add provider quotas, nested routes, live ranking, versioned prices, spend reservations, simultaneous request limits, and provider prompt caching. Add a request view and policy preview. | Two gateways share the last available budget correctly. Prism skips an exhausted provider, uses an eligible fallback and its prompt cache, and shows the decision and final charge. |
+| **C. Change settings live and support more clients** | Add configuration updates and rollback, maintained presets, Anthropic Messages, OpenAI Responses, embeddings, and more cloud providers. | Existing clients and configuration still work. SDK tests pass. An operator can preview, apply, and undo a change across gateways. |
+| **D. Support more teams and workloads** | Add routing based on the first message, richer analytics, roles and service accounts, audit history, retention controls, and guardrails. Schedule prompt templates, MCP, and additional media support afterward. | Test which tasks benefit from prompt-based routing. Verify that permissions hold through fallbacks and that operators can audit policy changes and check what data was kept. |
 
-Start with [exact caching #10](https://github.com/EduardoSaverin/Prism/issues/10), [admin API #15](https://github.com/EduardoSaverin/Prism/issues/15), and [tracing #18](https://github.com/EduardoSaverin/Prism/issues/18), pulling [Compose #23](https://github.com/EduardoSaverin/Prism/issues/23) into Milestone A. Carry [provider quotas #12](https://github.com/EduardoSaverin/Prism/issues/12), [cost policy #13](https://github.com/EduardoSaverin/Prism/issues/13), and [quota routing #14](https://github.com/EduardoSaverin/Prism/issues/14) into Milestone B. Use [live config #16](https://github.com/EduardoSaverin/Prism/issues/16) and [dashboard #22](https://github.com/EduardoSaverin/Prism/issues/22) for the control plane and operator experience. Put [semantic caching #11](https://github.com/EduardoSaverin/Prism/issues/11) behind provider prefix caching.
+Start with [exact cache #10](https://github.com/EduardoSaverin/Prism/issues/10), [admin API #15](https://github.com/EduardoSaverin/Prism/issues/15), [tracing #18](https://github.com/EduardoSaverin/Prism/issues/18), and [Compose #23](https://github.com/EduardoSaverin/Prism/issues/23). Milestone B builds on [provider quotas #12](https://github.com/EduardoSaverin/Prism/issues/12), [cost routing #13](https://github.com/EduardoSaverin/Prism/issues/13), and [quota routing #14](https://github.com/EduardoSaverin/Prism/issues/14). [Live config #16](https://github.com/EduardoSaverin/Prism/issues/16) and [dashboard #22](https://github.com/EduardoSaverin/Prism/issues/22) cover the operator workflow.
 
-Add backlog items with distinct acceptance criteria for nested routes and cycle validation, composite scoring and replay, budget reservations and reconciliation, in-flight limits, provider cache accounting, per-attempt cost records, the Responses API contract, model catalog versioning, preset publication and rollback, and session-pinned classification.
+Track nested routes and loop checks, live scoring and replay, spend reservations and reconciliation, simultaneous request limits, provider cache accounting, per-attempt costs, Responses API compatibility, model catalog versions, preset updates and rollback, and conversation routing as separate work items with their own tests.
+
+## Routing and reliability
+
+A **route** is the name the app uses. A **policy** tells Prism how to choose among the route’s providers or subroutes. The operator selects it. A route without a strategy tries targets in order. Existing routes keep their behavior.
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: Example of a route with a nested fallback
+    accDescr: Route A tries the primary model. If it cannot be used, Route A hands off to Route B, which ranks two backup models by latency.
+    RouteA["Route A<br/>Primary first, then Route B"] --> Primary["Primary model"]
+    RouteA -->|Primary unavailable| RouteB["Route B<br/>Ranks backups by latency"]
+    RouteB --> Backup1["Backup model 1"]
+    RouteB --> Backup2["Backup model 2"]
+```
+
+- **Nested routes.** Route A can try its primary model and then hand off to Route B, which picks the fastest of its own models. A third route can use both A and B. Prism rejects a loop like A → B → A before applying the configuration. Any subroute uses the same request deadline, retry allowance, and access restrictions. Reaching a target again through another branch does not reset its retry allowance.
+- **Maintained presets.** Ship ready-to-use policies that teams can inspect, pin to a version, and customize. Show what an update changes before applying it, keep the app-facing route name stable, and keep the last working version if an update fails. Prism can load installed presets without reaching the catalog.
+
+### Provider quotas and failover
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart LR
+    accTitle: How Prism handles provider quotas with or without headers
+    accDescr: Prism reads quota headers when present. Without them, it uses its own counter if both the limit and reset time are configured. Otherwise the quota remains unknown. A provider 429 triggers cooldown and eligible fallback in all cases.
+    Headers["Provider reports quota"] --> Reported["Use reported quota and reset time<br/>Skip while exhausted"]
+    Configured["No headers<br/>Limit and reset are known"] --> Count["Count only Prism’s usage<br/>Skip when the allowance is used up"]
+    Unknown["No headers<br/>Limit or reset is unknown"] --> Allow["Keep quota unknown<br/>Run the usual checks"]
+    Throttled["Provider returns 429<br/>In any case"] --> Cooldown["Cool down<br/>Try an eligible fallback"]
+```
+
+**Start with one Groq project and one chat model.** Refresh quota from each response that reports remaining daily requests, tokens per minute, and reset times. If the provider reports that its allowance is exhausted, skip it until reset. Let one real request establish the first reading or check the allowance after reset. [Groq rate-limit headers](https://console.groq.com/docs/rate-limits#rate-limit-headers)
+
+When a provider sends no quota headers, use the information Prism has:
+
+- **Limit and reset time are known.** Count the requests or tokens Prism sends against the configured allowance. Skip the target when the counter is full and reset it on schedule. Keys and gateways using the same allowance share the counter. Traffic sent outside Prism can still use up the provider’s quota.
+- **Limit or reset time is unknown.** Keep the remaining quota unknown and continue with the usual request checks. A `429` tells Prism the provider is throttling.
+
+For any provider `429`, put the target on cooldown and try the next eligible target. Use `Retry-After` for the delay when present and Prism’s default cooldown otherwise. Check capabilities, permissions, region, key health, and quota before ranking any target. Retry only within the request’s remaining time and attempt limit. Once a streamed reply has started, a failure ends the stream with an error and records any available usage.
+
+### Live ranking
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: How Prism orders providers with live ranking
+    accDescr: Prism filters eligible targets first, then ranks them by speed, cost and reliability when recent measurements are usable. Otherwise it uses the configured order.
+    Eligible["Filter by access, quota and health"] --> Data{"20+ attempts in the last hour?<br/>Latest within 15 minutes?"}
+    Data -->|Yes| Score["Score speed, cost and reliability<br/>Balanced weights are 0.5, 0.5 and 1"]
+    Data -->|Sparse or stale| Order["Use the configured target order"]
+    Score --> Try["Try the first eligible target<br/>Show how it was chosen"]
+    Order --> Try
+```
+
+**Live ranking is opt-in.** When an operator selects it, use Balanced unless they choose other weights. Prism compares eligible targets by speed, estimated cost, and how often the provider succeeds. The gateway tries the best-scoring target first and shows the inputs and fallback order. Permission, quota, and circuit-breaker checks run before scoring.
+
+| Preset | Speed | Cost | Reliability |
+| --- | ---: | ---: | ---: |
+| **Balanced** | 0.5 | 0.5 | 1 |
+| **Fastest** | 1 | 0 | 1 |
+| **Cheapest** | 0 | 1 | 1 |
+| **Most reliable** | 0.5 | 0.5 | 2 |
+
+- Use the last **60 minutes** of observations. A 10-minute-old measurement counts half as much as a new one. Treat data as stale after **15 minutes** without an observation, and start trusting a target’s measurements after **20 recent attempts**.
+- For streaming, measure both how soon a reply starts and how fast it continues. Count provider throttles, timeouts, and server errors against reliability. Leave out malformed client requests and calls cancelled by the client.
+- Use the configured target order when measurements are too sparse or stale. After establishing a baseline, use up to **5% of new conversations** to learn about eligible targets with sparse data.
+- On cost-sensitive routes, try priced targets before targets with unknown prices. An operator must explicitly allow unknown prices on those routes. Strict budgets require a safe cost bound for every attempt.
+
+The proposed score multiplies latency, estimated cost, and one divided by success rate, each raised to its own weight. **Lower is better**, and a zero weight ignores that factor. With equal weights, a target taking 0.6 seconds at $0.002 and 99% success beats one taking 0.4 seconds at $0.004 and 95% success. Replay past traffic to test the formula and starting weights before relying on the score.
+
+### Conversation routing
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: When Prism keeps or changes a conversation choice
+    accDescr: A new, expired or changed conversation choice is selected again. A temporary failure uses a fallback for one call. A target that is no longer eligible is replaced only after a fallback succeeds.
+    Turn["Message with conversation ID"] --> Pin{"Saved choice for<br/>this policy version?"}
+    Pin -->|Missing or expired| Choose["Choose a route<br/>Remember it for 60 minutes"]
+    Pin -->|Found| Check{"Check the saved target"}
+    Check -->|Success| Renew["Renew the 60-minute idle timer"]
+    Check -->|Temporary failure| Keep["Use a fallback for this call<br/>Keep the original choice"]
+    Check -->|No longer eligible| Replace["Replace the choice after<br/>a fallback succeeds"]
+```
+
+An optional policy can use the first message to send a code review to one route and a routine summary to another. If the classifier is unsure, fails, or cannot handle the input, use the configured fallback. Record and budget for the classifier call too.
+
+**Remember the chosen target for 60 minutes of inactivity.** Renew the timer after each successful turn. A new conversation ID, a new routing policy version, or expiry triggers a fresh choice. Keep the saved choice scoped to the team, route, and policy version.
+
+Check permissions and provider availability on each turn. For a temporary failure, use a fallback for that call and keep the saved choice. If the provider’s circuit opens, its quota runs out, or it is no longer allowed, update the saved choice only after an eligible fallback succeeds. For first-message routing, keep fallbacks within the route chosen for the conversation. [Routing ADR](adr/0014-compose-routing-policies.md)
+
+## Spend control and caching
+
+### Spend and limits
+
+```mermaid
+%%{init: {"sequence": {"width": 100, "height": 44, "actorMargin": 34, "mirrorActors": false}}}%%
+sequenceDiagram
+    accTitle: Two requests share the same remaining budget
+    accDescr: Prism reserves eight cents for the first request from a ten-cent balance. It rejects the second eight-cent request. The first request costs five cents, and Prism releases the unused three cents.
+    participant App
+    participant Prism
+    participant Provider
+    Note over Prism: 10¢ available
+    App->>Prism: Request A may cost 8¢
+    Note over Prism: Reserve 8¢. 2¢ left.
+    Prism->>Provider: Send A
+    App->>Prism: Request B may cost 8¢
+    Prism-->>App: Reject B (2¢ left)
+    Provider-->>Prism: A cost 5¢
+    Note over Prism: Charge 5¢ and release 3¢
+    Prism-->>App: Return A (5¢ left)
+```
+
+If a team has 10¢ left and two calls could each cost 8¢, Prism should reserve 8¢ for the first call before sending it. The second call sees only 2¢ available. If the first call actually costs 5¢, Prism records 5¢ and releases the other 3¢.
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: What happens to a spend reservation
+    accDescr: Prism settles confirmed usage, releases the full reservation for a request it never sent, and keeps an uncertain charge held for investigation.
+    Outcome{"What do we know<br/>about the attempt?"}
+    Outcome -->|Usage confirmed| Charge["Charge once<br/>Release the unused amount"]
+    Outcome -->|Request never sent| Release["Release the full reservation"]
+    Outcome -->|Charge still unknown| Hold["Keep the reservation<br/>Alert after 24 hours"]
+```
+
+- Apply limits to organizations, teams or projects, users or service accounts, and keys. The tightest applicable limit wins. Hard limits can block a request. Soft limits send alerts. Keep the existing budget reset periods and record who changes a limit.
+- **Reserve the most each billable attempt could cost.** Check and reserve in one step across all applicable hard budgets. Include bounded input and output, possible cache-write charges, and other applicable provider fees. Assume the request gets no cache discount. For strict-budget chat, use a configurable **1,024-token output cap** when the caller omits one. Apply the same checks before a billable retry, fallback, or classifier call. Block the attempt if Prism cannot safely bound its cost or confirm the reservation.
+- **Settle each charge once.** Use confirmed usage to record the charge and release the unused amount. If Prism knows it never sent the attempt, release the whole reservation. If the provider may have received it, keep the amount reserved while Prism checks the charge. Alert after **24 hours** without confirmation. Release or settle it when there is evidence or an operator records a decision in the audit log.
+- Keep a version of the prices used for each charge. A free model has an explicit zero price. An unknown price stays unknown and cannot pass a strict budget check. Track cached input and cache writes where the provider reports them. Keep spending enforcement separate from analytics.
+- Keep requests-per-minute and tokens-per-minute limits, and add a limit on **how many requests run at once**. A streaming request holds its slot until it finishes or is cancelled. A limit shared by the whole deployment needs a shared counter that can recover a slot if a gateway crashes.
+
+[Spend reservation ADR](adr/0015-reserve-spend-before-provider-attempts.md) · [Pricing and usage ADR](adr/0016-record-provider-attempts-and-version-pricing.md)
+
+### Three kinds of caching
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: What each cache reuses
+    accDescr: Exact caching returns a stored answer for the same request. Provider prompt caching reuses work on unchanged input and generates a fresh answer. Semantic caching may return a stored answer to an equivalent question.
+    Cache["What can be reused?"] --> Exact["Exact response · first<br/>Same eligible request"]
+    Cache --> Prompt["Provider prompt · next<br/>Same start of the prompt"]
+    Cache --> Semantic["Semantic response · later<br/>Same meaning, different wording"]
+    Exact --> Replay["Return the saved answer<br/>Skip the provider"]
+    Prompt --> Generate["Reuse provider work<br/>Generate a fresh answer"]
+    Semantic --> Match["Return a saved answer<br/>Only if the match qualifies"]
+```
+
+| Type | What it reuses | When we build it |
+| --- | --- | --- |
+| **Exact response** | A previous answer to the same eligible non-streaming chat request. Prism skips the provider call and records zero provider spend. | Finish first. Check access, request limits, and budgets before lookup. Bypass caching for tool requests. Keep entries separate by team and route, expire them, and allow a caller to bypass the cache. Route changes should stop old entries from being reused. |
+| **Provider prompt** | Work the provider did on the unchanged start of a prompt, such as instructions or conversation history. The provider still writes a fresh answer. | Build next. Start with Anthropic and one OpenAI-compatible endpoint. Show cached input, uncached input, and cache-write cost. Test streams, tools, and fallbacks. |
+| **Semantic response** | A previous answer to a differently worded question with the same meaning. | Evaluate later as opt-in work. Test that similar-looking questions receive the right answer and that stale or cross-tenant answers are never reused. |
+
+[Cache design ADR](adr/0013-separate-response-and-provider-prompt-caching.md) · [Semantic cache #11](https://github.com/EduardoSaverin/Prism/issues/11)
+
+## API and provider coverage
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: The order Prism adds client APIs
+    accDescr: Prism starts with Chat Completions and Models, adds Anthropic Messages and OpenAI Responses, and then adds embeddings and media support.
+    Today["Today<br/>Chat Completions and Models"]
+    Next["Next<br/>Anthropic Messages and OpenAI Responses"]
+    Embed["Then<br/>Embeddings"]
+    Media["Later<br/>Image and document inputs, then more media"]
+    Today --> Next --> Embed --> Media
+```
+
+Keep Chat Completions and Models compatible with existing clients. Add Anthropic Messages and OpenAI Responses, then embeddings. Test each API with real SDKs, including streaming, tool calls, structured output, cancellation, errors, and usage reporting where supported.
+
+Keep a versioned model list showing what each target supports, its limits, region, prices, and cache features. Use it to skip models that cannot handle a request. Prioritize Bedrock, Vertex AI, and Azure where they add capacity or cloud identity support. Keep private OpenAI-compatible endpoints supported. Add image and document inputs before expanding into audio and image generation. [API and provider ADR](adr/0018-keep-client-protocols-and-provider-capabilities-explicit.md)
+
+## Administration, observability and security
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: From configuration changes to request inspection
+    accDescr: Prism validates admin changes before activation. A running gateway checks access and records attempts and costs for request inspection.
+    Edit["Authorized admin proposes a change"] --> Validate{"Valid configuration?"}
+    Validate -->|Yes| Activate["Activate the new version<br/>Keep rollback available"]
+    Validate -->|No| Preserve["Keep using the last valid version"]
+    Activate --> Gateway["Gateway checks access on each request"]
+    Preserve --> Gateway
+    Gateway --> Record["Record attempts, timing and cost<br/>Metadata by default"]
+    Record --> Inspect["Operator looks up the request by ID"]
+```
+
+- **See a request.** Search by request ID. Show why Prism picked or skipped a provider, which attempts ran, when the reply started, which input was cached, and what is charged or still uncertain. Start with traces and basic metrics, then add views by team, key, app, user, and session. Add tool analytics and exports later. Keep request and response contents out of logs by default.
+- **Change settings safely.** Start with read-only access to usage and budgets. Later, let authorized admins edit keys, budgets, routes, presets, and prices. Validate a complete configuration before applying it. Show which version each gateway is using and let admins roll back. A running request keeps one consistent route configuration while current access restrictions still apply.
+- **Control access and data.** Separate admin roles from inference keys. Add scoped service accounts, sign-in through an identity provider, audit history, and allowlists for models, operations, and regions. Support turning content capture on explicitly, deleting stored content, and masking sensitive data. Keep credential values out of traces, configuration records, and exports. Gateway data retention and provider data retention are separate controls.
+- **Install and operate Prism.** Ship Compose early, then add Helm, backup and restore, and upgrade and rollback checks before general availability.
+- **Add agent tools later.** Add versioned prompt templates after config rollback works. Give the gateway for AI tools (MCP) its own milestone for tool registration, permissions, credentials, and an audit record of calls.
+
+[Configuration ADR](adr/0017-activate-versioned-config-snapshots.md) · [Telemetry ADR](adr/0016-record-provider-attempts-and-version-pricing.md)
+
+## Deployment and outages
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart TB
+    accTitle: What Prism stores in single-process and multi-process deployments
+    accDescr: One gateway can use memory for live state and SQLite for strict spend. Multiple gateways coordinate live state in Redis, use PostgreSQL for spend and configuration, and keep their last validated routes locally.
+    Deploy{"How many gateway processes?"}
+    Deploy -->|One| One["Local memory for live state<br/>SQLite for strict spend"]
+    Deploy -->|Two or more| Many["Each gateway keeps its<br/>last validated routes locally"]
+    Many --> Redis["Redis<br/>Quotas, request slots, session pins<br/>and live routing measurements"]
+    Many --> SQL["PostgreSQL<br/>Spend ledger and config version"]
+```
+
+**One gateway process** can keep recent health readings, provider quotas, request slots, and conversation choices in memory. Store strict spend reservations in SQL so they survive a restart. SQLite is enough for this setup.
+
+**Two or more gateway processes** share quota counters, request slots, conversation choices, and routing health readings in Redis. Use PostgreSQL for the spend ledger and the active configuration version. Each gateway keeps a local copy of its last validated routes.
+
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart LR
+    accTitle: How Prism responds when a limit is reached or a shared service fails
+    accDescr: Stale health data uses the configured order. A reached limit returns 429, and unconfirmed admission returns 503. Configuration and conversation stores each have a safe fallback.
+    Health["Routing measurements go stale"] --> Order["Use configured order<br/>Keep access and limit checks"]
+    Full["Strict limit reached"] --> TooMany["Return 429"]
+    Unknown["Strict admission cannot be confirmed"] --> Unavailable["Return 503"]
+    Config["Configuration store unavailable"] --> Last["Use last valid routes<br/>only if access can be checked"]
+    Pin["Saved conversation choice unavailable"] --> Fallback["Use configured fallback<br/>Return 503 if none is eligible"]
+```
+
+| If this fails | What Prism does |
+| --- | --- |
+| **Telemetry or live health data** | Keep serving. When routing measurements go stale, use the configured target order and continue checking eligibility and limits. |
+| **Strict request or spend limits** | Return `429` when the limit is reached. Return `503` when Prism cannot confirm it can admit the request. |
+| **Configuration store** | Use the last validated routes while current access rules can still be checked. Reject affected traffic if Prism lacks a valid configuration or cannot verify access. |
+| **Conversation store** | If Prism cannot read the saved choice, use the configured fallback for that call and record why. Return `503` if there is no eligible fallback. |
 
 ## Verification and success measures
 
-- **Routing.** Reject invalid route graphs while continuing to serve the last valid configuration. Replay healthy, throttled, and failing targets with fixed inputs. Measure eventual success, attempts per request, time to first token, and tail latency. Retain revision 0.2's proposed goal of at least 99% request success in an injected primary outage with an eligible, healthy fallback. Publish the workload and failure conditions with results.
-- **Spend.** Drive concurrent attempts from two replicas, simulate provider uncertainty, and restart a worker. Verify atomic admission, idempotent settlement, and reconciliation across price changes and period rollover. Report any uncertainty separately from settled spend.
-- **Caching.** Repeat identical requests and run multi-turn workloads with changing user messages. Measure upstream calls avoided, provider cache-read and cache-write tokens, net cost, and latency. Verify expiry, tenant isolation, policy invalidation, and retention.
-- **Compatibility and operations.** Test real SDKs, streamed cancellation, route and preset rollback, and least-privilege access. Establish the current overhead baseline on a mock upstream and publish the effect of each new request-path control under the same load.
+```mermaid
+%%{init: {"flowchart": {"nodeSpacing": 24, "rankSpacing": 28, "padding": 10, "wrappingWidth": 150}}}%%
+flowchart LR
+    accTitle: What we test before a milestone is ready
+    accDescr: The release checks cover provider fallback, shared spend, cache behavior, and client compatibility during changes and outages.
+    Outage["Primary provider outage"] --> Route["Goal of at least 99% success<br/>with an eligible, healthy fallback"]
+    Race["Two gateways near a budget cap"] --> Spend["No double spending<br/>Settle each charge once"]
+    Cache["Repeat requests and follow-up turns"] --> Reuse["Verify cache behavior<br/>Measure cost and latency"]
+    Ops["SDK tests and dependency outages"] --> Safe["Verify access, rollback<br/>and safe failure behavior"]
+```
 
-## Design decisions to confirm
+- **Routing.** Simulate a primary outage with a healthy, eligible fallback. Keep the proposed goal of at least 99% request success in that test. Report latency, time to first token, and attempts per request.
+- **Spend.** Run two gateways near the same budget cap. Verify that each charge is recorded once, including after a timeout, restart, price change, or budget reset.
+- **Caching.** Test identical requests and changing messages in the same conversation. Measure skipped provider calls, cached tokens, cost, and latency. Check expiry, configuration changes, and isolation.
+- **Compatibility and operations.** Run the SDK tests and exercise cancellation, access restrictions, upgrades, and configuration rollback. Simulate losing live measurements, shared limits, configuration, and saved conversation choices. Measure how much time Prism itself adds before and after new controls.
 
-- The first provider for quota integration, and how frequently its observations can be trusted or refreshed.
-- The scoring window, normalization and zero-price behavior, reliability sample minimum, and initial preset weights.
-- The strict-budget upper-bound estimator, reservation expiry and ambiguity policy, and settled-charge reconciliation data model.
-- Conversation affinity expiry, supported classifier inputs, and policy for changing a pinned route mid-session.
-- Which deployment sizes require shared telemetry, concurrency, and route state, and how each behaves during dependency failure.
+[Architecture decision records](adr/)
