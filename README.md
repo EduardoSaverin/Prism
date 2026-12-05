@@ -317,6 +317,8 @@ Revoking a key takes effect within about 2 seconds: every instance checks the da
 
 Run `prism --help` or `prism <command> --help` for every option.
 
+Each gateway checks its YAML file for changes every 250 ms when started with `prism serve --config` or the `PRISM_CONFIG` app factory. Replace the file atomically so the gateway reads a complete edit. The gateway validates and builds the new configuration before applying it to new requests. In-flight requests finish on their original configuration and invalid edits leave the last valid configuration active. Replicas pick up edits independently, so make the updated file available to each one.
+
 ### Endpoints
 
 | Endpoint | Description |
@@ -330,7 +332,7 @@ Run `prism --help` or `prism <command> --help` for every option.
 
 ![Prism architecture](docs/diagrams/architecture.svg)
 
-The diagram shows the target design. Today Prism runs as the data plane only: it reads the YAML config at startup, checks virtual keys against the database (through an in-memory or Redis cache), writes usage records to it in batches, and keeps no other state, so several instances can run side by side. The control plane (admin API, dashboard and live config reload) is not built yet.
+The diagram shows the target design. Today the data plane loads and watches its YAML config, checks virtual keys against the database through an in-memory or Redis cache, and writes usage records in batches. The admin API, dashboard and coordinated config rollout are planned.
 
 Each request passes through five stages: authenticate (virtual key), pre-process (plugins), route, call the provider, post-process. Every failure is classified. It is then retried, failed over to the next target, or returned to the client as a standard OpenAI error object.
 

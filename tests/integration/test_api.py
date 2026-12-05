@@ -1,5 +1,6 @@
+import asyncio
 import json
-from collections.abc import Sequence
+from collections.abc import AsyncIterator, Mapping, Sequence
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from pathlib import Path
@@ -8,7 +9,8 @@ from typing import Any
 import httpx
 import pytest
 
-from prism.config import ConfigError, load_config, parse_config
+from prism.config import ConfigError, PrismConfig, load_config, parse_config
+from prism.core.gateway import Gateway
 from prism.core.governance.keys import (
     Authenticator,
     InMemoryKeyCache,
@@ -16,6 +18,7 @@ from prism.core.governance.keys import (
     generate_key,
     hash_key,
 )
+from prism.core.types import ChatChunk, ChatRequest, ResolvedKey, Target
 from prism.core.usage.batching import BatchingUsageRecorder
 from prism.core.usage.record import UsageRecord
 from prism.main import Governance, create_app
@@ -184,6 +187,96 @@ async def test_models_lists_the_routes() -> None:
         body = (await client.get("/v1/models")).json()
     assert body["object"] == "list"
     assert [m["id"] for m in body["data"]] == ["chat"]
+
+
+async def test_yaml_reload_changes_cache_keys_and_keeps_the_active_stream(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    stream_started = asyncio.Event()
+    release_stream = asyncio.Event()
+    old_closed = asyncio.Event()
+    reload_rejected = asyncio.Event()
+    replacement_built = asyncio.Event()
+
+    class PausedAdapter(ScriptedAdapter):
+        async def chat_stream(
+            self, req: ChatRequest, target: Target, key: ResolvedKey | None
+        ) -> AsyncIterator[ChatChunk]:
+            async for chunk in super().chat_stream(req, target, key):
+                yield chunk
+                stream_started.set()
+                await release_stream.wait()
+                assert not self.closed
+
+        async def aclose(self) -> None:
+            await super().aclose()
+            old_closed.set()
+
+    def save_config(*providers: str) -> None:
+        routes = [route("chat", providers[0], cache={"exact": True})]
+        if len(providers) > 1:
+            routes.append(route("second", providers[1]))
+        pending = path.with_suffix(".tmp")
+        pending.write_text(json.dumps(config_for(list(providers), routes)), encoding="utf-8")
+        pending.replace(path)
+
+    path = tmp_path / "prism.yaml"
+    save_config("old")
+    old = PausedAdapter("old", reply="original")
+    new = ScriptedAdapter("new", reply="updated")
+    adapters = {"new": new, "extra": ScriptedAdapter("extra")}
+    config = load_config(path)
+    gateway = build_gateway(config, {}, adapter_factory=lambda _: old)
+
+    def build_replacement(config: PrismConfig, env: Mapping[str, str]) -> Gateway:
+        replacement = build_gateway(config, env, adapter_factory=lambda p: adapters[p.id])
+        replacement_built.set()
+        return replacement
+
+    monkeypatch.setattr("prism.runtime.build_gateway", build_replacement)
+    monkeypatch.setattr("prism.runtime.log.warning", lambda *_: reload_rejected.set())
+    lookup = DictLookup()
+    headers = bearer(lookup.add(KeyRecord(id="k1", team_id="t1")))
+    app = create_app(
+        config,
+        gateway=gateway,
+        config_path=path,
+        governance=Governance(Authenticator(lookup, InMemoryKeyCache(), PEPPER)),
+    )
+    endpoint = "/v1/chat/completions"
+    async with app.router.lifespan_context(app), client_for(app) as client:
+        initial = await client.post(endpoint, json=BODY, headers=headers)
+        assert initial.headers["x-prism-cache-reason"] == "no_match"
+
+        path.write_text("invalid: [", encoding="utf-8")
+        await asyncio.wait_for(reload_rejected.wait(), timeout=3)
+        cached = await client.post(endpoint, json=BODY, headers=headers)
+        assert cached.headers["x-prism-cache-reason"] == "exact_match"
+        assert cached.json() == initial.json()
+
+        async with asyncio.TaskGroup() as tasks:
+            stream = tasks.create_task(
+                client.post(endpoint, json={**BODY, "stream": True}, headers=headers)
+            )
+            try:
+                await asyncio.wait_for(stream_started.wait(), timeout=3)
+                save_config("new", "extra")
+                await asyncio.wait_for(replacement_built.wait(), timeout=3)
+                assert (await client.get("/readyz")).json()["routes"] == 2
+                models = await client.get("/v1/models", headers=headers)
+                assert [model["id"] for model in models.json()["data"]] == ["chat", "second"]
+                refreshed = await client.post(endpoint, json=BODY, headers=headers)
+                assert refreshed.headers["x-prism-cache-reason"] == "no_match"
+                assert refreshed.json()["choices"][0]["message"]["content"] == "updated"
+                assert not old.closed
+            finally:
+                release_stream.set()
+
+        assert '"content":"original"' in stream.result().text
+        assert "data: [DONE]" in stream.result().text
+        await asyncio.wait_for(old_closed.wait(), timeout=3)
+        assert not new.closed
+    assert new.closed
 
 
 async def test_without_a_config_there_are_no_models_and_chat_is_404() -> None:

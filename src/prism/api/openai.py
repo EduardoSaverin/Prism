@@ -68,7 +68,7 @@ def current_key(request: Request) -> KeyRecord | None:
 
 
 def get_gateway(request: Request) -> Gateway:
-    gateway: Gateway | None = request.app.state.gateway
+    gateway: Gateway | None = request.state.gateway_snapshot.gateway
     if gateway is None:
         raise PrismError(
             ErrorKind.ROUTE_NOT_FOUND, "No routes are configured. Start Prism with --config."
@@ -203,7 +203,7 @@ async def _sse(
 
 @router.get("/models", summary="List models")
 async def list_models(request: Request) -> dict[str, Any]:
-    gateway: Gateway | None = request.app.state.gateway
+    gateway: Gateway | None = request.state.gateway_snapshot.gateway
     key = current_key(request)
     names = [
         name

@@ -158,6 +158,7 @@ def serve(
             usage=usage,
             database=database,
             auth_disabled=no_auth,
+            config_path=config,
         )
     except ConfigError as exc:
         typer.echo(f"Config is not valid:\n{exc}", err=True)

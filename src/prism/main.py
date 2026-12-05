@@ -7,6 +7,7 @@ import os
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from fastapi import FastAPI, Request
@@ -24,6 +25,7 @@ from prism.core.governance.rate_limits import InMemoryRateLimiter, RateLimiter
 from prism.core.response_cache import InMemoryResponseCache, ResponseCache
 from prism.core.usage.batching import BatchingUsageRecorder
 from prism.providers.registry import build_gateway
+from prism.runtime import GatewayRuntime, GatewaySnapshot, GatewaySnapshotMiddleware
 
 if TYPE_CHECKING:
     from sqlalchemy.ext.asyncio import AsyncEngine
@@ -137,15 +139,20 @@ def create_app(
     database: Service | None = None,
     auth_disabled: bool = False,
     environ: Mapping[str, str] | None = None,
+    config_path: Path | None = None,
 ) -> FastAPI:
-    """Build the app. Pass a config to load routes and providers.
+    """Build the app. Pass a config path to watch it for changes.
 
     Every /v1 request needs a virtual key, checked by `governance`. With no
     governance, /v1 refuses every request, unless `auth_disabled` is set.
     With a `usage` recorder, every /v1/chat/completions request leaves a usage record.
     """
+    env = os.environ if environ is None else environ
+    if config is None and config_path is not None:
+        config = load_config(config_path)
     if gateway is None and config is not None:
-        gateway = build_gateway(config, os.environ if environ is None else environ)
+        gateway = build_gateway(config, env)
+    runtime = GatewayRuntime(GatewaySnapshot(config, gateway), config_path, env)
     # Started in this order and stopped in reverse: the usage recorder writes its
     # last batch before the database it writes to is closed.
     services: list[Service] = [
@@ -157,16 +164,15 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         async with AsyncExitStack() as cleanup:
-            if gateway is not None:
-                cleanup.push_async_callback(gateway.aclose)
+            cleanup.push_async_callback(runtime.aclose)
             for service in services:
                 await service.start()
                 cleanup.push_async_callback(service.aclose)
+            await runtime.start()
             yield
 
     app = FastAPI(title="Prism", version=__version__, lifespan=lifespan)
-    app.state.config = config
-    app.state.gateway = gateway
+    app.add_middleware(GatewaySnapshotMiddleware, runtime=runtime)
     app.state.authenticator = governance.authenticator if governance else None
     app.state.budgets = governance.budgets if governance else None
     app.state.rate_limiter = governance.rate_limiter if governance else InMemoryRateLimiter()
@@ -193,8 +199,8 @@ def create_app(
         return {"status": "ok"}
 
     @app.get("/readyz", tags=["Health"], summary="Readiness check")
-    async def readyz() -> dict[str, object]:
-        loaded: PrismConfig | None = app.state.config
+    async def readyz(request: Request) -> dict[str, object]:
+        loaded: PrismConfig | None = request.state.gateway_snapshot.config
         return {
             "status": "ready",
             "version": __version__,
@@ -215,10 +221,9 @@ def app_from_env() -> FastAPI:
     cache when it is set. Usage records go to the same database.
     """
     path = os.environ.get("PRISM_CONFIG")
-    config = load_config(path) if path else None
     database = connect_database(os.environ)
     return create_app(
-        config,
+        config_path=Path(path) if path else None,
         governance=build_governance(os.environ, database),
         usage=build_usage_recorder(database),
         database=database,
