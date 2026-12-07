@@ -15,9 +15,13 @@ import asyncio
 import logging
 import random
 import time
-from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from typing import TypeVar
+from typing import TYPE_CHECKING, TypeVar
+
+from anyio import CancelScope
+from opentelemetry.trace import SpanKind, StatusCode, use_span
 
 from prism.config import PrismConfig, RouteConfig
 from prism.core.context import RequestContext
@@ -48,6 +52,9 @@ from prism.core.types import (
 from prism.plugins.base import Plugin, Reject, ShortCircuit
 from prism.providers.base import ProviderAdapter
 
+if TYPE_CHECKING:
+    from opentelemetry.trace import Span, Tracer
+
 log = logging.getLogger(__name__)
 
 T = TypeVar("T")
@@ -75,9 +82,36 @@ class CallResult:
 
 @dataclass
 class StreamResult:
-    chunks: AsyncIterator[ChatChunk]
+    chunks: AsyncGenerator[ChatChunk]
     target: Target | None
     attempts: int
+    _upstream: _ProviderStream | None = field(default=None, repr=False)
+
+    async def aclose(self) -> None:
+        try:
+            await self.chunks.aclose()
+        finally:
+            if self._upstream is not None:
+                await self._upstream.aclose()
+
+
+@dataclass
+class _ProviderStream:
+    iterator: AsyncIterator[ChatChunk]
+    span: Span | None
+    _closed: bool = False
+
+    async def aclose(self, outcome: str = "cancelled", error: ErrorKind | None = None) -> None:
+        if self._closed:
+            return
+        self._closed = True
+        try:
+            with CancelScope(shield=True):
+                await _close(self.iterator)
+        finally:
+            if self.span is not None:
+                _attempt_outcome(self.span, outcome, error)
+                self.span.end()
 
 
 @dataclass
@@ -160,6 +194,7 @@ class Gateway:
         ctx: RequestContext,
         *,
         before_provider: Callable[[RouteRuntime], Awaitable[ChatResponse | None]] | None = None,
+        tracer: Tracer | None = None,
     ) -> CallResult:
         route = self.resolve(req.model)
         short = await self._before(ctx)
@@ -175,7 +210,7 @@ class Gateway:
         async def call(adapter: ProviderAdapter, target: Target, key: ResolvedKey | None):
             return await adapter.chat(req, target, key)
 
-        response, target, attempts = await self._run(route, ctx, call)
+        response, target, attempts, _ = await self._run(route, ctx, call, tracer=tracer)
         self._record_success(target, ctx)
         self._record_cost(target, response.usage, ctx)
         response.model = req.model
@@ -183,7 +218,9 @@ class Gateway:
             await plugin.after_response(ctx, response)
         return CallResult(response, target, attempts)
 
-    async def stream(self, req: ChatRequest, ctx: RequestContext) -> StreamResult:
+    async def stream(
+        self, req: ChatRequest, ctx: RequestContext, *, tracer: Tracer | None = None
+    ) -> StreamResult:
         route = self.resolve(req.model)
         short = await self._before(ctx)
         if short is not None:
@@ -204,46 +241,56 @@ class Gateway:
                     provider_id=target.provider_id,
                 ) from exc
             except BaseException:
-                await _close(iterator)
+                with CancelScope(shield=True):
+                    await _close(iterator)
                 raise
             return first, iterator
 
-        (first, iterator), target, attempts = await self._run(route, ctx, call)
+        (first, iterator), target, attempts, span = await self._run(
+            route, ctx, call, tracer=tracer, keep_span_open=True
+        )
         breaker = self.breakers.get(target.provider_id, target.model)
         breaker.record_success()
-        chunks = self._relay(first, iterator, target, req, ctx)
-        return StreamResult(chunks, target, attempts)
+        upstream = _ProviderStream(iterator, span)
+        chunks = self._relay(first, upstream, target, req, ctx)
+        return StreamResult(chunks, target, attempts, upstream)
 
     async def _relay(
         self,
         first: ChatChunk,
-        iterator: AsyncIterator[ChatChunk],
+        upstream: _ProviderStream,
         target: Target,
         req: ChatRequest,
         ctx: RequestContext,
-    ) -> AsyncIterator[ChatChunk]:
+    ) -> AsyncGenerator[ChatChunk]:
         adapter = self.adapters[target.provider_id]
         want_usage = req.wants_stream_usage
+        outcome = "cancelled"
+        error_kind = None
         try:
-            async for chunk in _prepend(first, iterator):
+            async for chunk in _prepend(first, upstream.iterator):
                 if chunk.usage is not None:
                     self._record_cost(target, chunk.usage, ctx)
                     if not want_usage:
                         chunk.usage = None
                 chunk.model = req.model
                 yield chunk
-        except PrismError:
+        except PrismError as error:
+            outcome, error_kind = "error", error.kind
             raise
         except Exception as exc:
             error = self._to_prism_error(adapter, exc, target)
+            outcome, error_kind = "error", error.kind
             if error.kind in _BREAKER_KINDS:
                 self.breakers.get(target.provider_id, target.model).record_failure()
             log.warning(
                 "Stream from %s failed after it started: %s", target.provider_id, error.message
             )
             raise error from exc
+        else:
+            outcome = "success"
         finally:
-            await _close(iterator)
+            await upstream.aclose(outcome, error_kind)
         self.tracker.record(target, ctx.elapsed_s())
 
     async def _before(self, ctx: RequestContext) -> ChatResponse | None:
@@ -261,7 +308,10 @@ class Gateway:
         route: RouteRuntime,
         ctx: RequestContext,
         call: Callable[[ProviderAdapter, Target, ResolvedKey | None], Awaitable[T]],
-    ) -> tuple[T, Target, int]:
+        *,
+        tracer: Tracer | None = None,
+        keep_span_open: bool = False,
+    ) -> tuple[T, Target, int, Span | None]:
         attempts = _Attempts()
         max_retries = route.config.retry.max_retries
         base_s = route.config.retry.backoff_ms / 1000
@@ -305,37 +355,63 @@ class Gateway:
                 attempts.count += 1
                 ctx.attempt = attempts.count
                 ctx.target = target
-                started = self.clock()
-                try:
-                    result = await call(adapter, target, key)
-                except asyncio.CancelledError:
-                    ctx.provider_may_have_received_request = True
-                    breaker.release()
-                    raise
-                except Exception as exc:
-                    if not isinstance(exc, RequestNotSentError):
-                        ctx.provider_may_have_received_request = True
-                    error = self._to_prism_error(adapter, exc, target)
-                    attempts.record(error)
-                    self._after_failure(error, breaker, pool, key, target)
-                    log.info(
-                        "Attempt %d on %s/%s failed: %s (%s)",
-                        attempts.count,
-                        target.provider_id,
-                        target.model,
-                        error.kind.value,
-                        error.message,
+                span = (
+                    tracer.start_span(
+                        "prism.provider.attempt",
+                        kind=SpanKind.CLIENT,
+                        attributes={
+                            "prism.route": route.config.name,
+                            "prism.provider": target.provider_id,
+                            "prism.model": target.model,
+                            "prism.attempt": attempts.count,
+                        },
+                        record_exception=False,
+                        set_status_on_exception=False,
                     )
-                    if not self._should_retry(error, retry, max_retries, breaker):
-                        if self._should_try_next(error, route):
-                            break
-                        raise error from exc
-                    await self.sleep(self._retry_delay(error, retry, base_s))
-                    continue
-                else:
-                    ctx.provider_may_have_received_request = True
-                    ctx.metadata["upstream_latency_s"] = self.clock() - started
-                    return result, target, attempts.count
+                    if tracer is not None
+                    else None
+                )
+                try:
+                    started = self.clock()
+                    try:
+                        with _use_attempt_span(span):
+                            result = await call(adapter, target, key)
+                    except asyncio.CancelledError:
+                        ctx.provider_may_have_received_request = True
+                        breaker.release()
+                        _attempt_outcome(span, "cancelled")
+                        raise
+                    except Exception as exc:
+                        if not isinstance(exc, RequestNotSentError):
+                            ctx.provider_may_have_received_request = True
+                        error = self._to_prism_error(adapter, exc, target)
+                        _attempt_outcome(span, "error", error.kind)
+                        attempts.record(error)
+                        self._after_failure(error, breaker, pool, key, target)
+                        log.info(
+                            "Attempt %d on %s/%s failed: %s (%s)",
+                            attempts.count,
+                            target.provider_id,
+                            target.model,
+                            error.kind.value,
+                            error.message,
+                        )
+                        if not self._should_retry(error, retry, max_retries, breaker):
+                            if self._should_try_next(error, route):
+                                break
+                            raise error from exc
+                    else:
+                        ctx.provider_may_have_received_request = True
+                        ctx.metadata["upstream_latency_s"] = self.clock() - started
+                        if keep_span_open:
+                            stream_span, span = span, None
+                            return result, target, attempts.count, stream_span
+                        _attempt_outcome(span, "success")
+                        return result, target, attempts.count, None
+                finally:
+                    if span is not None:
+                        span.end()
+                await self.sleep(self._retry_delay(error, retry, base_s))
 
         raise self._final_error(route, attempts)
 
@@ -437,13 +513,28 @@ async def _close(iterator: AsyncIterator[ChatChunk]) -> None:
             log.debug("Ignoring an error while closing an upstream stream", exc_info=True)
 
 
+def _use_attempt_span(span: Span | None) -> AbstractContextManager[Span | None]:
+    if span is None:
+        return nullcontext()
+    return use_span(span, record_exception=False, set_status_on_exception=False)
+
+
+def _attempt_outcome(span: Span | None, outcome: str, error: ErrorKind | None = None) -> None:
+    if span is None:
+        return
+    span.set_attribute("prism.attempt.outcome", outcome)
+    if error is not None:
+        span.set_status(StatusCode.ERROR)
+        span.set_attribute("error.type", error.value)
+
+
 async def _prepend(first: ChatChunk, rest: AsyncIterator[ChatChunk]) -> AsyncIterator[ChatChunk]:
     yield first
     async for chunk in rest:
         yield chunk
 
 
-async def _response_as_chunks(resp: ChatResponse, with_usage: bool) -> AsyncIterator[ChatChunk]:
+async def _response_as_chunks(resp: ChatResponse, with_usage: bool) -> AsyncGenerator[ChatChunk]:
     for choice in resp.choices:
         message = choice.message
         yield ChatChunk(

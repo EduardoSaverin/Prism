@@ -8,6 +8,12 @@ from typing import Any
 
 import httpx
 import pytest
+from opentelemetry.sdk.trace import TracerProvider
+from opentelemetry.sdk.trace.export import SimpleSpanProcessor
+from opentelemetry.sdk.trace.export.in_memory_span_exporter import InMemorySpanExporter
+from opentelemetry.trace import SpanKind, StatusCode, get_current_span
+from starlette.requests import ClientDisconnect
+from starlette.types import Message, Receive, Scope, Send
 
 from prism.config import ConfigError, PrismConfig, load_config, parse_config
 from prism.core.gateway import Gateway
@@ -93,6 +99,181 @@ async def test_chat_completion_returns_the_answer_and_prism_headers() -> None:
     assert response.headers["x-prism-provider"] == "a"
     assert response.headers["x-prism-model"] == "a-model"
     assert response.headers["x-prism-cache"] == "miss"
+
+
+@pytest.mark.parametrize("stream", [False, True])
+async def test_chat_request_span_covers_the_entire_response(stream: bool) -> None:
+    spans = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    gateway = build(config_for(["a"], [route("chat", "a")]), {"a": ScriptedAdapter("a")}).gateway
+    app = create_app(gateway=gateway, auth_disabled=True, tracer=provider.get_tracer("test"))
+    body_chunks = 0
+
+    async def observe_body(scope: Scope, receive: Receive, send: Send) -> None:
+        async def checked_send(message: Message) -> None:
+            nonlocal body_chunks
+            if message["type"] == "http.response.body":
+                body_chunks += 1
+                assert get_current_span().is_recording()
+                assert all(span.kind is not SpanKind.SERVER for span in spans.get_finished_spans())
+                if stream and b'"choices":' in message.get("body", b""):
+                    assert spans.get_finished_spans() == ()
+            await send(message)
+
+        await app(scope, receive, checked_send)
+
+    try:
+        async with client_for(observe_body) as client:
+            response = await client.post("/v1/chat/completions", json={**BODY, "stream": stream})
+            assert response.status_code == 200
+            assert body_chunks > 1 if stream else body_chunks == 1
+        async with client_for(app) as client:
+            assert (await client.get("/healthz")).status_code == 200
+
+        (span,) = (s for s in spans.get_finished_spans() if s.kind is SpanKind.SERVER)
+        assert span.name == "POST /v1/chat/completions"
+        assert span.attributes == {
+            "http.request.method": "POST",
+            "http.route": "/v1/chat/completions",
+            "prism.request_id": response.headers["x-prism-request-id"],
+        }
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize("stream", [False, True])
+@pytest.mark.parametrize(("retry_after", "final_provider"), [(1, "a"), (42, "b")])
+async def test_provider_retry_and_fallback_spans_share_the_request_parent(
+    retry_after: int, final_provider: str, stream: bool
+) -> None:
+    spans = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    primary = ScriptedAdapter("a", errors=[RetryAfterError(429, retry_after)])
+    gateway = build(
+        config_for(["a", "b"], [route("chat", "a", "b")]),
+        {"a": primary, "b": ScriptedAdapter("b")},
+    ).gateway
+    app = create_app(gateway=gateway, auth_disabled=True, tracer=provider.get_tracer("test"))
+
+    try:
+        async with client_for(app) as client:
+            response = await client.post("/v1/chat/completions", json={**BODY, "stream": stream})
+        assert response.status_code == 200
+        assert response.headers["x-prism-provider"] == final_provider
+
+        failed, succeeded, request = spans.get_finished_spans()
+        assert request.kind is SpanKind.SERVER
+        assert request.context is not None
+        for number, attempt in enumerate((failed, succeeded), start=1):
+            assert attempt.name == "prism.provider.attempt"
+            assert attempt.kind is SpanKind.CLIENT
+            assert attempt.context is not None
+            assert attempt.context.trace_id == request.context.trace_id
+            assert attempt.parent == request.context
+            assert attempt.attributes is not None
+            assert attempt.attributes["prism.attempt"] == number
+            assert attempt.attributes["prism.route"] == "chat"
+            assert not attempt.events
+
+        assert failed.attributes is not None
+        assert failed.attributes["prism.provider"] == "a"
+        assert failed.attributes["prism.model"] == "a-model"
+        assert failed.attributes["error.type"] == "rate_limited"
+        assert failed.status.status_code is StatusCode.ERROR
+        assert succeeded.attributes is not None
+        assert succeeded.attributes["prism.provider"] == final_provider
+        assert succeeded.attributes["prism.model"] == f"{final_provider}-model"
+        assert succeeded.attributes["prism.attempt.outcome"] == "success"
+    finally:
+        provider.shutdown()
+
+
+async def test_provider_attempt_span_records_a_midstream_failure() -> None:
+    spans = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    adapter = ScriptedAdapter("a", pieces=["first", "second"], break_stream_after=1)
+    gateway = build(config_for(["a"], [route("chat", "a")]), {"a": adapter}).gateway
+    app = create_app(gateway=gateway, auth_disabled=True, tracer=provider.get_tracer("test"))
+
+    try:
+        async with client_for(app) as client:
+            response = await client.post("/v1/chat/completions", json={**BODY, "stream": True})
+        assert '"content":"first"' in response.text
+        assert "upstream_unavailable" in response.text
+        attempt, request = spans.get_finished_spans()
+        assert attempt.parent == request.context
+        assert attempt.status.status_code is StatusCode.ERROR
+        assert attempt.attributes is not None
+        assert attempt.attributes["prism.attempt.outcome"] == "error"
+        assert attempt.attributes["error.type"] == "upstream_unavailable"
+    finally:
+        provider.shutdown()
+
+
+@pytest.mark.parametrize(
+    "disconnect_on", ["http.response.start", "http.response.body", "upstream_read"]
+)
+async def test_provider_attempt_closes_when_client_disconnects(disconnect_on: str) -> None:
+    spans = InMemorySpanExporter()
+    provider = TracerProvider(shutdown_on_exit=False)
+    provider.add_span_processor(SimpleSpanProcessor(spans))
+    upstream_closed = asyncio.Event()
+    upstream_waiting = asyncio.Event()
+    resume_upstream = asyncio.Event()
+
+    class ClosingAdapter(ScriptedAdapter):
+        async def chat_stream(
+            self, req: ChatRequest, target: Target, key: ResolvedKey | None
+        ) -> AsyncIterator[ChatChunk]:
+            try:
+                async for chunk in super().chat_stream(req, target, key):
+                    yield chunk
+                    if disconnect_on == "upstream_read":
+                        upstream_waiting.set()
+                        await resume_upstream.wait()
+            finally:
+                upstream_closed.set()
+
+    gateway = build(config_for(["a"], [route("chat", "a")]), {"a": ClosingAdapter("a")}).gateway
+    app = create_app(gateway=gateway, auth_disabled=True, tracer=provider.get_tracer("test"))
+
+    async def disconnect(scope: Scope, receive: Receive, send: Send) -> None:
+        scope["asgi"] = {"version": "3.0", "spec_version": "2.4"}
+
+        async def disconnected_send(message: Message) -> None:
+            if message["type"] == disconnect_on:
+                assert spans.get_finished_spans() == ()
+                assert not upstream_closed.is_set()
+                raise OSError("client disconnected")
+            await send(message)
+
+        await app(scope, receive, disconnected_send)
+
+    try:
+        async with client_for(disconnect) as client:
+            request = client.post("/v1/chat/completions", json={**BODY, "stream": True})
+            if disconnect_on == "upstream_read":
+                task = asyncio.create_task(request)
+                try:
+                    await asyncio.wait_for(upstream_waiting.wait(), timeout=3)
+                    assert spans.get_finished_spans() == ()
+                finally:
+                    task.cancel()
+                    with pytest.raises(asyncio.CancelledError):
+                        await task
+            else:
+                with pytest.raises(ClientDisconnect):
+                    await request
+        assert upstream_closed.is_set()
+        attempt, request = spans.get_finished_spans()
+        assert attempt.parent == request.context
+        assert attempt.attributes is not None
+        assert attempt.attributes["prism.attempt.outcome"] == "cancelled"
+    finally:
+        provider.shutdown()
 
 
 async def test_the_cost_is_not_sent_to_the_client() -> None:

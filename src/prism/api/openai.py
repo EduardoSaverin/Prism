@@ -6,17 +6,19 @@ import json
 import logging
 import re
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Annotated, Any
 
+from anyio import CancelScope
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from starlette.types import Send
 
 from prism.api.usage import record_usage
 from prism.core.context import RequestContext
 from prism.core.errors import ErrorKind, PrismError
-from prism.core.gateway import Gateway, RouteRuntime
+from prism.core.gateway import Gateway, RouteRuntime, StreamResult
 from prism.core.governance.budgets import BudgetTracker
 from prism.core.governance.keys import Authenticator, KeyRecord
 from prism.core.governance.rate_limits import RateLimiter
@@ -141,7 +143,7 @@ async def chat_completions(
         if body.stream:
             if key is not None:
                 await rate_limiter.reserve(key, ctx)
-            stream = await gateway.stream(ctx.request, ctx)
+            stream = await gateway.stream(ctx.request, ctx, tracer=request.app.state.tracer)
             headers = {
                 **_headers(
                     rid, stream.target, cache_reason="streaming" if stream.target else "plugin"
@@ -149,10 +151,10 @@ async def chat_completions(
                 "Cache-Control": "no-cache",
                 "X-Accel-Buffering": "no",
             }
-            return StreamingResponse(
-                _sse(stream.chunks, request, ctx), media_type="text/event-stream", headers=headers
-            )
-        result = await gateway.chat(ctx.request, ctx, before_provider=before_provider)
+            return _ChatStreamingResponse(stream, request, ctx, headers)
+        result = await gateway.chat(
+            ctx.request, ctx, before_provider=before_provider, tracer=request.app.state.tracer
+        )
     except BaseException as error:
         await record_usage(request, ctx, error)
         raise
@@ -167,9 +169,29 @@ async def chat_completions(
     )
 
 
+class _ChatStreamingResponse(StreamingResponse):
+    def __init__(
+        self, stream: StreamResult, request: Request, ctx: RequestContext, headers: dict[str, str]
+    ) -> None:
+        self.stream = stream
+        self.events = _sse(stream.chunks, request, ctx)
+        super().__init__(self.events, media_type="text/event-stream", headers=headers)
+
+    async def stream_response(self, send: Send) -> None:
+        try:
+            await super().stream_response(send)
+        finally:
+            # ASGI can disconnect during send, while both iterators are suspended.
+            with CancelScope(shield=True):
+                try:
+                    await self.stream.aclose()
+                finally:
+                    await self.events.aclose()
+
+
 async def _sse(
     chunks: AsyncIterator[ChatChunk], request: Request, ctx: RequestContext
-) -> AsyncIterator[str]:
+) -> AsyncGenerator[str]:
     # The usage record is written when the stream ends, however it ends.
     ended: BaseException | None = None
     try:

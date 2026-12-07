@@ -13,9 +13,11 @@ from typing import TYPE_CHECKING, Protocol
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
+from opentelemetry.trace import get_tracer
 
 from prism import __version__
 from prism.api import openai as openai_api
+from prism.api.tracing import ChatTracingMiddleware
 from prism.config import PrismConfig, load_config
 from prism.core.errors import ErrorKind, PrismError
 from prism.core.gateway import Gateway
@@ -28,6 +30,7 @@ from prism.providers.registry import build_gateway
 from prism.runtime import GatewayRuntime, GatewaySnapshot, GatewaySnapshotMiddleware
 
 if TYPE_CHECKING:
+    from opentelemetry.trace import Tracer
     from sqlalchemy.ext.asyncio import AsyncEngine
 
     from prism.store.admin import Sessions
@@ -140,6 +143,7 @@ def create_app(
     auth_disabled: bool = False,
     environ: Mapping[str, str] | None = None,
     config_path: Path | None = None,
+    tracer: Tracer | None = None,
 ) -> FastAPI:
     """Build the app. Pass a config path to watch it for changes.
 
@@ -172,7 +176,10 @@ def create_app(
             yield
 
     app = FastAPI(title="Prism", version=__version__, lifespan=lifespan)
+    app_tracer = tracer if tracer is not None else get_tracer("prism")
     app.add_middleware(GatewaySnapshotMiddleware, runtime=runtime)
+    app.add_middleware(ChatTracingMiddleware, tracer=app_tracer)
+    app.state.tracer = app_tracer
     app.state.authenticator = governance.authenticator if governance else None
     app.state.budgets = governance.budgets if governance else None
     app.state.rate_limiter = governance.rate_limiter if governance else InMemoryRateLimiter()
