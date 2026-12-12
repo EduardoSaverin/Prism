@@ -16,17 +16,16 @@ import logging
 import random
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Mapping, Sequence
-from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, TypeVar
+from typing import TypeVar
 
 from anyio import CancelScope
-from opentelemetry.trace import SpanKind, StatusCode, use_span
 
 from prism.config import PrismConfig, RouteConfig
 from prism.core.context import RequestContext
 from prism.core.errors import ErrorKind, PrismError, RequestNotSentError
 from prism.core.keys import KeyPool, NoUsableKeyError, key_id
+from prism.core.observability import NO_OBSERVER, Attempt, AttemptObserver, AttemptOutcome
 from prism.core.policies.base import RoutingPolicy
 from prism.core.policies.latency import LatencyTracker
 from prism.core.policies.registry import make_policy
@@ -51,9 +50,6 @@ from prism.core.types import (
 )
 from prism.plugins.base import Plugin, Reject, ShortCircuit
 from prism.providers.base import ProviderAdapter
-
-if TYPE_CHECKING:
-    from opentelemetry.trace import Span, Tracer
 
 log = logging.getLogger(__name__)
 
@@ -97,11 +93,16 @@ class StreamResult:
 
 @dataclass
 class _ProviderStream:
+    """An open provider stream and the attempt it belongs to."""
+
     iterator: AsyncIterator[ChatChunk]
-    span: Span | None
+    attempt: Attempt
+    ctx: RequestContext
     _closed: bool = False
 
-    async def aclose(self, outcome: str = "cancelled", error: ErrorKind | None = None) -> None:
+    async def aclose(
+        self, outcome: AttemptOutcome = AttemptOutcome.CANCELLED, error: ErrorKind | None = None
+    ) -> None:
         if self._closed:
             return
         self._closed = True
@@ -109,9 +110,10 @@ class _ProviderStream:
             with CancelScope(shield=True):
                 await _close(self.iterator)
         finally:
-            if self.span is not None:
-                _attempt_outcome(self.span, outcome, error)
-                self.span.end()
+            # Only this attempt can have set the usage: failed attempts report none.
+            self.attempt.finish(
+                outcome, error=error, usage=self.ctx.usage, cost_usd=self.ctx.cost_usd
+            )
 
 
 @dataclass
@@ -194,7 +196,7 @@ class Gateway:
         ctx: RequestContext,
         *,
         before_provider: Callable[[RouteRuntime], Awaitable[ChatResponse | None]] | None = None,
-        tracer: Tracer | None = None,
+        observer: AttemptObserver = NO_OBSERVER,
     ) -> CallResult:
         route = self.resolve(req.model)
         short = await self._before(ctx)
@@ -210,16 +212,17 @@ class Gateway:
         async def call(adapter: ProviderAdapter, target: Target, key: ResolvedKey | None):
             return await adapter.chat(req, target, key)
 
-        response, target, attempts, _ = await self._run(route, ctx, call, tracer=tracer)
+        response, target, attempts, attempt = await self._run(route, ctx, call, observer)
         self._record_success(target, ctx)
         self._record_cost(target, response.usage, ctx)
+        attempt.finish(AttemptOutcome.SUCCESS, usage=response.usage, cost_usd=ctx.cost_usd)
         response.model = req.model
         for plugin in self.plugins:
             await plugin.after_response(ctx, response)
         return CallResult(response, target, attempts)
 
     async def stream(
-        self, req: ChatRequest, ctx: RequestContext, *, tracer: Tracer | None = None
+        self, req: ChatRequest, ctx: RequestContext, *, observer: AttemptObserver = NO_OBSERVER
     ) -> StreamResult:
         route = self.resolve(req.model)
         short = await self._before(ctx)
@@ -246,12 +249,10 @@ class Gateway:
                 raise
             return first, iterator
 
-        (first, iterator), target, attempts, span = await self._run(
-            route, ctx, call, tracer=tracer, keep_span_open=True
-        )
+        (first, iterator), target, attempts, attempt = await self._run(route, ctx, call, observer)
         breaker = self.breakers.get(target.provider_id, target.model)
         breaker.record_success()
-        upstream = _ProviderStream(iterator, span)
+        upstream = _ProviderStream(iterator, attempt, ctx)
         chunks = self._relay(first, upstream, target, req, ctx)
         return StreamResult(chunks, target, attempts, upstream)
 
@@ -265,7 +266,7 @@ class Gateway:
     ) -> AsyncGenerator[ChatChunk]:
         adapter = self.adapters[target.provider_id]
         want_usage = req.wants_stream_usage
-        outcome = "cancelled"
+        outcome = AttemptOutcome.CANCELLED
         error_kind = None
         try:
             async for chunk in _prepend(first, upstream.iterator):
@@ -276,11 +277,11 @@ class Gateway:
                 chunk.model = req.model
                 yield chunk
         except PrismError as error:
-            outcome, error_kind = "error", error.kind
+            outcome, error_kind = AttemptOutcome.ERROR, error.kind
             raise
         except Exception as exc:
             error = self._to_prism_error(adapter, exc, target)
-            outcome, error_kind = "error", error.kind
+            outcome, error_kind = AttemptOutcome.ERROR, error.kind
             if error.kind in _BREAKER_KINDS:
                 self.breakers.get(target.provider_id, target.model).record_failure()
             log.warning(
@@ -288,7 +289,7 @@ class Gateway:
             )
             raise error from exc
         else:
-            outcome = "success"
+            outcome = AttemptOutcome.SUCCESS
         finally:
             await upstream.aclose(outcome, error_kind)
         self.tracker.record(target, ctx.elapsed_s())
@@ -308,10 +309,13 @@ class Gateway:
         route: RouteRuntime,
         ctx: RequestContext,
         call: Callable[[ProviderAdapter, Target, ResolvedKey | None], Awaitable[T]],
-        *,
-        tracer: Tracer | None = None,
-        keep_span_open: bool = False,
-    ) -> tuple[T, Target, int, Span | None]:
+        observer: AttemptObserver,
+    ) -> tuple[T, Target, int, Attempt]:
+        """Try the route's targets in policy order until one answers.
+
+        Failed attempts are finished here. The successful attempt is returned open:
+        the caller finishes it once the usage is known.
+        """
         attempts = _Attempts()
         max_retries = route.config.retry.max_retries
         base_s = route.config.retry.backoff_ms / 1000
@@ -355,63 +359,41 @@ class Gateway:
                 attempts.count += 1
                 ctx.attempt = attempts.count
                 ctx.target = target
-                span = (
-                    tracer.start_span(
-                        "prism.provider.attempt",
-                        kind=SpanKind.CLIENT,
-                        attributes={
-                            "prism.route": route.config.name,
-                            "prism.provider": target.provider_id,
-                            "prism.model": target.model,
-                            "prism.attempt": attempts.count,
-                        },
-                        record_exception=False,
-                        set_status_on_exception=False,
-                    )
-                    if tracer is not None
-                    else None
-                )
+                attempt = observer.attempt_started(route.config.name, target, attempts.count)
+                started = self.clock()
                 try:
-                    started = self.clock()
-                    try:
-                        with _use_attempt_span(span):
-                            result = await call(adapter, target, key)
-                    except asyncio.CancelledError:
+                    with attempt.active():
+                        result = await call(adapter, target, key)
+                except Exception as exc:
+                    if not isinstance(exc, RequestNotSentError):
                         ctx.provider_may_have_received_request = True
-                        breaker.release()
-                        _attempt_outcome(span, "cancelled")
-                        raise
-                    except Exception as exc:
-                        if not isinstance(exc, RequestNotSentError):
-                            ctx.provider_may_have_received_request = True
-                        error = self._to_prism_error(adapter, exc, target)
-                        _attempt_outcome(span, "error", error.kind)
-                        attempts.record(error)
-                        self._after_failure(error, breaker, pool, key, target)
-                        log.info(
-                            "Attempt %d on %s/%s failed: %s (%s)",
-                            attempts.count,
-                            target.provider_id,
-                            target.model,
-                            error.kind.value,
-                            error.message,
-                        )
-                        if not self._should_retry(error, retry, max_retries, breaker):
-                            if self._should_try_next(error, route):
-                                break
-                            raise error from exc
-                    else:
-                        ctx.provider_may_have_received_request = True
-                        ctx.metadata["upstream_latency_s"] = self.clock() - started
-                        if keep_span_open:
-                            stream_span, span = span, None
-                            return result, target, attempts.count, stream_span
-                        _attempt_outcome(span, "success")
-                        return result, target, attempts.count, None
-                finally:
-                    if span is not None:
-                        span.end()
-                await self.sleep(self._retry_delay(error, retry, base_s))
+                    error = self._to_prism_error(adapter, exc, target)
+                    attempt.finish(AttemptOutcome.ERROR, error=error.kind)
+                    attempts.record(error)
+                    self._after_failure(error, breaker, pool, key, target)
+                    log.info(
+                        "Attempt %d on %s/%s failed: %s (%s)",
+                        attempts.count,
+                        target.provider_id,
+                        target.model,
+                        error.kind.value,
+                        error.message,
+                    )
+                    if not self._should_retry(error, retry, max_retries, breaker):
+                        if self._should_try_next(error, route):
+                            break
+                        raise error from exc
+                    await self.sleep(self._retry_delay(error, retry, base_s))
+                    continue
+                except BaseException:  # cancelled: the client went away or the task was stopped
+                    ctx.provider_may_have_received_request = True
+                    breaker.release()
+                    attempt.finish(AttemptOutcome.CANCELLED)
+                    raise
+                else:
+                    ctx.provider_may_have_received_request = True
+                    ctx.metadata["upstream_latency_s"] = self.clock() - started
+                    return result, target, attempts.count, attempt
 
         raise self._final_error(route, attempts)
 
@@ -511,21 +493,6 @@ async def _close(iterator: AsyncIterator[ChatChunk]) -> None:
             await close()
         except Exception:
             log.debug("Ignoring an error while closing an upstream stream", exc_info=True)
-
-
-def _use_attempt_span(span: Span | None) -> AbstractContextManager[Span | None]:
-    if span is None:
-        return nullcontext()
-    return use_span(span, record_exception=False, set_status_on_exception=False)
-
-
-def _attempt_outcome(span: Span | None, outcome: str, error: ErrorKind | None = None) -> None:
-    if span is None:
-        return
-    span.set_attribute("prism.attempt.outcome", outcome)
-    if error is not None:
-        span.set_status(StatusCode.ERROR)
-        span.set_attribute("error.type", error.value)
 
 
 async def _prepend(first: ChatChunk, rest: AsyncIterator[ChatChunk]) -> AsyncIterator[ChatChunk]:

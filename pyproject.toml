@@ -36,6 +36,10 @@ postgres = [
 redis = [
     "redis>=5.0",
 ]
+otel = [
+    "opentelemetry-sdk>=1.30",
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
+]
 
 [dependency-groups]
 dev = [
@@ -50,6 +54,7 @@ dev = [
     "redis>=5.0",
     "fakeredis>=2.26",
     "opentelemetry-sdk>=1.30",
+    "opentelemetry-exporter-otlp-proto-http>=1.30",
 ]
 
 [build-system]

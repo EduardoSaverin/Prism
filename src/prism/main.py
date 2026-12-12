@@ -13,10 +13,10 @@ from typing import TYPE_CHECKING, Protocol
 from fastapi import FastAPI, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
-from opentelemetry.trace import get_tracer
 
 from prism import __version__
 from prism.api import openai as openai_api
+from prism.api.request_ids import request_id
 from prism.api.tracing import ChatTracingMiddleware
 from prism.config import PrismConfig, load_config
 from prism.core.errors import ErrorKind, PrismError
@@ -28,9 +28,10 @@ from prism.core.response_cache import InMemoryResponseCache, ResponseCache
 from prism.core.usage.batching import BatchingUsageRecorder
 from prism.providers.registry import build_gateway
 from prism.runtime import GatewayRuntime, GatewaySnapshot, GatewaySnapshotMiddleware
+from prism.telemetry.attempts import TracingAttemptObserver
+from prism.telemetry.setup import Tracing, configure_tracing
 
 if TYPE_CHECKING:
-    from opentelemetry.trace import Tracer
     from sqlalchemy.ext.asyncio import AsyncEngine
 
     from prism.store.admin import Sessions
@@ -143,13 +144,14 @@ def create_app(
     auth_disabled: bool = False,
     environ: Mapping[str, str] | None = None,
     config_path: Path | None = None,
-    tracer: Tracer | None = None,
+    tracing: Tracing | None = None,
 ) -> FastAPI:
     """Build the app. Pass a config path to watch it for changes.
 
     Every /v1 request needs a virtual key, checked by `governance`. With no
     governance, /v1 refuses every request, unless `auth_disabled` is set.
     With a `usage` recorder, every /v1/chat/completions request leaves a usage record.
+    `tracing` defaults to the global (usually no-op) OpenTelemetry tracer.
     """
     env = os.environ if environ is None else environ
     if config is None and config_path is not None:
@@ -157,9 +159,12 @@ def create_app(
     if gateway is None and config is not None:
         gateway = build_gateway(config, env)
     runtime = GatewayRuntime(GatewaySnapshot(config, gateway), config_path, env)
+    tracing = tracing if tracing is not None else configure_tracing({})
     # Started in this order and stopped in reverse: the usage recorder writes its
-    # last batch before the database it writes to is closed.
+    # last batch before the database it writes to is closed, and spans are
+    # exported last, after everything that could still end one.
     services: list[Service] = [
+        tracing,
         *([database] if database else []),
         *(governance.services if governance else []),
         *([usage] if usage else []),
@@ -176,10 +181,9 @@ def create_app(
             yield
 
     app = FastAPI(title="Prism", version=__version__, lifespan=lifespan)
-    app_tracer = tracer if tracer is not None else get_tracer("prism")
     app.add_middleware(GatewaySnapshotMiddleware, runtime=runtime)
-    app.add_middleware(ChatTracingMiddleware, tracer=app_tracer)
-    app.state.tracer = app_tracer
+    app.add_middleware(ChatTracingMiddleware, tracer=tracing.tracer)
+    app.state.attempt_observer = TracingAttemptObserver(tracing.tracer)
     app.state.authenticator = governance.authenticator if governance else None
     app.state.budgets = governance.budgets if governance else None
     app.state.rate_limiter = governance.rate_limiter if governance else InMemoryRateLimiter()
@@ -189,7 +193,7 @@ def create_app(
 
     @app.exception_handler(PrismError)
     async def _prism_error(request: Request, exc: PrismError) -> JSONResponse:
-        headers = {**exc.headers(), "x-prism-request-id": openai_api.request_id(request)}
+        headers = {**exc.headers(), "x-prism-request-id": request_id(request)}
         return JSONResponse(exc.to_openai_error(), status_code=exc.http_status, headers=headers)
 
     @app.exception_handler(RequestValidationError)
@@ -225,7 +229,8 @@ def app_from_env() -> FastAPI:
 
     PRISM_CONFIG names the config file. Virtual keys are checked against
     PRISM_DATABASE_URL using PRISM_KEY_PEPPER, with PRISM_REDIS_URL as a shared
-    cache when it is set. Usage records go to the same database.
+    cache when it is set. Usage records go to the same database. Traces go to
+    OTEL_EXPORTER_OTLP_ENDPOINT when it is set.
     """
     path = os.environ.get("PRISM_CONFIG")
     database = connect_database(os.environ)
@@ -234,4 +239,5 @@ def app_from_env() -> FastAPI:
         governance=build_governance(os.environ, database),
         usage=build_usage_recorder(database),
         database=database,
+        tracing=configure_tracing(os.environ),
     )

@@ -2,10 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
+import inspect
 import json
 import logging
-import re
-import uuid
 from collections.abc import AsyncGenerator, AsyncIterator
 from typing import Annotated, Any
 
@@ -15,6 +15,8 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from starlette.types import Send
 
+from prism.api.request_ids import request_id
+from prism.api.tracing import trace_request
 from prism.api.usage import record_usage
 from prism.core.context import RequestContext
 from prism.core.errors import ErrorKind, PrismError
@@ -22,6 +24,7 @@ from prism.core.gateway import Gateway, RouteRuntime, StreamResult
 from prism.core.governance.budgets import BudgetTracker
 from prism.core.governance.keys import Authenticator, KeyRecord
 from prism.core.governance.rate_limits import RateLimiter
+from prism.core.observability import AttemptObserver
 from prism.core.response_cache import (
     ResponseCache,
     cache_skip_reason,
@@ -32,18 +35,7 @@ from prism.core.types import ChatChunk, ChatRequest, ChatResponse, Target
 
 log = logging.getLogger(__name__)
 
-_REQUEST_ID = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _bearer = HTTPBearer(auto_error=False, description="Prism virtual key (pk-prism-...)")
-
-
-def request_id(request: Request) -> str:
-    existing = getattr(request.state, "request_id", None)
-    if existing:
-        return str(existing)
-    incoming = request.headers.get("x-request-id", "")
-    value = incoming if _REQUEST_ID.match(incoming) else uuid.uuid4().hex
-    request.state.request_id = value
-    return value
 
 
 async def require_virtual_key(
@@ -114,6 +106,7 @@ async def chat_completions(
     budgets: BudgetTracker | None = request.app.state.budgets
     rate_limiter: RateLimiter = request.app.state.rate_limiter
     cache: ResponseCache = request.app.state.response_cache
+    observer: AttemptObserver = request.app.state.attempt_observer
     cache_entry: tuple[str, int] | None = None
     cache_reason = "plugin"
     bypass_cache = request.headers.get("x-prism-cache-bypass") == "1"
@@ -143,7 +136,7 @@ async def chat_completions(
         if body.stream:
             if key is not None:
                 await rate_limiter.reserve(key, ctx)
-            stream = await gateway.stream(ctx.request, ctx, tracer=request.app.state.tracer)
+            stream = await gateway.stream(ctx.request, ctx, observer=observer)
             headers = {
                 **_headers(
                     rid, stream.target, cache_reason="streaming" if stream.target else "plugin"
@@ -153,13 +146,13 @@ async def chat_completions(
             }
             return _ChatStreamingResponse(stream, request, ctx, headers)
         result = await gateway.chat(
-            ctx.request, ctx, before_provider=before_provider, tracer=request.app.state.tracer
+            ctx.request, ctx, before_provider=before_provider, observer=observer
         )
     except BaseException as error:
-        await record_usage(request, ctx, error)
+        await _request_ended(request, ctx, error)
         raise
 
-    await record_usage(request, ctx, None)
+    await _request_ended(request, ctx, None)
     if cache_entry is not None and cacheable_response(result.response):
         digest, ttl_s = cache_entry
         await cache.put(digest, result.response, ttl_s)
@@ -174,6 +167,8 @@ class _ChatStreamingResponse(StreamingResponse):
         self, stream: StreamResult, request: Request, ctx: RequestContext, headers: dict[str, str]
     ) -> None:
         self.stream = stream
+        self.request = request
+        self.ctx = ctx
         self.events = _sse(stream.chunks, request, ctx)
         super().__init__(self.events, media_type="text/event-stream", headers=headers)
 
@@ -186,7 +181,16 @@ class _ChatStreamingResponse(StreamingResponse):
                 try:
                     await self.stream.aclose()
                 finally:
+                    if inspect.getasyncgenstate(self.events) == inspect.AGEN_CREATED:
+                        await self._ended_before_first_event()
                     await self.events.aclose()
+
+    async def _ended_before_first_event(self) -> None:
+        # The client left before _sse started, so _sse never recorded the request.
+        try:
+            await _request_ended(self.request, self.ctx, asyncio.CancelledError())
+        except Exception:
+            log.exception("Could not settle stream %s after the client left", self.ctx.request_id)
 
 
 async def _sse(
@@ -212,7 +216,7 @@ async def _sse(
         raise
     finally:
         try:
-            await record_usage(request, ctx, ended)
+            await _request_ended(request, ctx, ended)
         except PrismError as error:
             if ended is not None:
                 raise
@@ -221,6 +225,14 @@ async def _sse(
         yield f"data: {json.dumps(ended.to_openai_error())}\n\n"
         return
     yield "data: [DONE]\n\n"
+
+
+async def _request_ended(
+    request: Request, ctx: RequestContext, error: BaseException | None
+) -> None:
+    # The span first: settling budgets can raise, and the span should still say how it ended.
+    trace_request(request, ctx, error)
+    await record_usage(request, ctx, error)
 
 
 @router.get("/models", summary="List models")

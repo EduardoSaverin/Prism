@@ -125,6 +125,19 @@ def test_no_auth_starts_on_loopback(host: str, no_uvicorn: list[dict[str, object
     assert no_uvicorn == [{"host": host, "port": 8000}]
 
 
+def test_serve_explains_how_to_install_tracing(
+    monkeypatch: pytest.MonkeyPatch, no_uvicorn: list[dict[str, object]]
+) -> None:
+    import sys
+
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector:4318")
+    monkeypatch.setitem(sys.modules, "opentelemetry.exporter.otlp.proto.http.trace_exporter", None)
+    result = runner.invoke(app, ["serve", "--no-auth"])
+    assert result.exit_code == EXIT_BAD_CONFIG
+    assert "prismgw[otel]" in result.stderr
+    assert no_uvicorn == []
+
+
 def test_serve_needs_a_pepper(
     monkeypatch: pytest.MonkeyPatch, no_uvicorn: list[dict[str, object]]
 ) -> None:

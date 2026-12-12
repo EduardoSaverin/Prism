@@ -135,6 +135,7 @@ def serve(
     import uvicorn
 
     from prism.main import build_governance, build_usage_recorder, connect_database, create_app
+    from prism.telemetry.setup import TracingSetupError, configure_tracing
 
     if no_auth and not _is_loopback(host):
         typer.echo(
@@ -144,6 +145,11 @@ def serve(
         raise typer.Exit(EXIT_BAD_CONFIG)
 
     loaded = _load_or_exit(config) if config else None
+    try:
+        tracing = configure_tracing(os.environ)
+    except TracingSetupError as exc:
+        typer.echo(str(exc), err=True)
+        raise typer.Exit(EXIT_BAD_CONFIG) from exc
     database = governance = usage = None
     if not no_auth:
         _pepper_or_exit()
@@ -159,6 +165,7 @@ def serve(
             database=database,
             auth_disabled=no_auth,
             config_path=config,
+            tracing=tracing,
         )
     except ConfigError as exc:
         typer.echo(f"Config is not valid:\n{exc}", err=True)

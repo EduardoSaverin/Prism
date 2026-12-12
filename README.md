@@ -30,6 +30,7 @@ Teams that use several LLM providers often end up with provider SDKs scattered t
 | Routing | Priority, weighted, round-robin and latency policies. Retries with backoff and jitter, fallback chains, a circuit breaker per target. Weighted key pools, optionally limited per target. |
 | Governance | Teams and hashed virtual keys with allowed routes, expiry and revocation, managed with the CLI. Optional Redis cache shared by instances. |
 | Cost and usage | Model prices in the config and a US dollar cost for every request, from its token usage. A usage record for every request, written to the database in batches off the request path. |
+| Tracing | An OpenTelemetry span for every chat request and every provider attempt, with the route, target, outcome, tokens and cost. Exported over OTLP. |
 | Storage | SQLite or PostgreSQL, with Alembic migrations |
 
 The full product specification is in the [product requirements document](docs/PRD.md).
@@ -221,6 +222,26 @@ Records never slow a request down. Each one goes into an in-memory queue, and a 
 
 Usage records need the database, so they are written whenever virtual keys are on. `prism serve --no-auth` records nothing.
 
+### Tracing
+
+Prism creates OpenTelemetry spans for `/v1/chat/completions`. To send them to a collector, install the `otel` extra and set the standard endpoint variable:
+
+```bash
+pip install 'prismgw[otel]'
+export OTEL_EXPORTER_OTLP_ENDPOINT=http://localhost:4318
+```
+
+Each request produces one trace:
+
+- **`POST /v1/chat/completions`** (server span) lasts until the last byte of the response, including a whole SSE stream. It holds the request ID, HTTP status, route, final provider and model, `prism.status` (the same status as the usage record), the number of attempts, whether the cache answered, the tokens and the cost.
+- **`prism.provider.attempt`** (client span) is a child of the request span. There is one for each call to a provider, so a retry or a fallback shows up as a second attempt. Each attempt holds the route, provider, model, attempt number and outcome (`success`, `error` or `cancelled`). A failed attempt also holds its `error.type`, such as `rate_limited`. A successful one holds its tokens and cost. A streamed attempt ends when its stream ends.
+
+Tokens use the OpenTelemetry GenAI names (`gen_ai.usage.input_tokens` and `gen_ai.usage.output_tokens`). The cost is `prism.cost_usd`, a float. The exact amount is in the usage record. Prompts, completions and keys are never put on a span.
+
+Only a 5xx response marks the request span as an error. A stream that fails after it has started still returns HTTP 200, so check `prism.status` to find failed streams.
+
+Prism sends spans over OTLP/HTTP. `OTEL_EXPORTER_OTLP_TRACES_ENDPOINT` overrides the endpoint for traces, `OTEL_SERVICE_NAME` names the service (default `prism`), and `OTEL_SDK_DISABLED=true` turns tracing off. The exporter reads the other `OTEL_EXPORTER_OTLP_*` settings, such as headers, itself. With no endpoint set, Prism uses the global tracer, which does nothing unless another tool, such as `opentelemetry-instrument`, installed one. Spans still waiting to be sent are flushed when the app shuts down.
+
 ### Budgets
 
 Run `prism db-upgrade` before starting the gateway with budget support. Create a
@@ -299,6 +320,7 @@ Revoking a key takes effect within about 2 seconds: every instance checks the da
 | `PRISM_DATABASE_URL` | SQLAlchemy database URL. For PostgreSQL, install the `postgres` extra and use `postgresql+asyncpg://...` | `sqlite+aiosqlite:///./prism.db` |
 | `PRISM_KEY_PEPPER` | Secret used to hash virtual keys, at least 32 characters. Required unless the server runs with `--no-auth`. | none |
 | `PRISM_REDIS_URL` | Redis URL, for running more than one instance. Install the `redis` extra (`pip install 'prismgw[redis]'`). | none (in-memory) |
+| `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP collector to send traces to. Install the `otel` extra. See [Tracing](#tracing). | none (no export) |
 | Provider keys | Any variable that the config file names, for example `GROQ_KEY_1` | none |
 
 ### CLI
@@ -345,6 +367,7 @@ Most of the logic sits behind three contracts:
 | `ProviderAdapter` | [`src/prism/providers/base.py`](src/prism/providers/base.py) | Translates requests, responses, streams and errors for one provider |
 | `Plugin` | [`src/prism/plugins/base.py`](src/prism/plugins/base.py) | Runs hooks before and after each request |
 | `RoutingPolicy` | [`src/prism/core/policies/base.py`](src/prism/core/policies/base.py) | Decides the order in which a route's targets are tried |
+| `AttemptObserver` | [`src/prism/core/observability.py`](src/prism/core/observability.py) | Is told when each provider attempt starts and how it ended. Tracing is one observer. |
 
 Design decisions are recorded as ADRs in [`docs/adr/`](docs/adr/).
 
@@ -427,7 +450,7 @@ An adapter is complete when it passes the full contract suite.
 
 ```text
 src/prism/
-├── api/           HTTP routes (/v1/chat/completions, /v1/models)
+├── api/           HTTP routes (/v1/chat/completions, /v1/models), request IDs, request spans
 ├── core/          types, errors, gateway pipeline, key pools, circuit breakers, pricing
 │   ├── policies/      routing policy contract, one file per policy, and the registry that picks one
 │   ├── governance/    virtual key and team rules, key hashing, cache and authentication
@@ -435,6 +458,7 @@ src/prism/
 ├── providers/     adapter contract, OpenAI-compatible, Anthropic and Gemini adapters, registry
 ├── plugins/       plugin contract
 ├── store/         database models, migrations, team and key management, Redis key cache, usage sink
+├── telemetry/     OpenTelemetry exporter setup, span attributes, and the tracing attempt observer
 ├── config.py      configuration schema and loader
 ├── main.py        ASGI application
 └── cli.py         the `prism` command

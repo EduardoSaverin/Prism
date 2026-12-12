@@ -29,3 +29,17 @@ charges and a potentially billed failed attempt.
 Operators can investigate a request even when its last target obscures earlier
 failures. Replay and analytics can use the same routing evidence. Failed writes
 to the reporting sink cannot change strict spend enforcement.
+
+## Implementation notes
+
+- Tracing for attempts is built ([#18](https://github.com/EduardoSaverin/Prism/issues/18)).
+  The gateway reports each attempt through the `AttemptObserver` contract in
+  `core/observability.py` and does not import OpenTelemetry. The OpenTelemetry
+  observer lives in `telemetry/`. Each attempt is a client span under the
+  request's server span, with route, target, attempt number, outcome, error kind,
+  tokens and cost. Traces are exported over OTLP/HTTP when the standard
+  `OTEL_EXPORTER_OTLP_*` variables are set (the `otel` extra).
+- Upstream receipt certainty, the policy version, the decision inputs and
+  versioned prices are not on spans yet. They arrive with spend reservations
+  ([ADR 0015](0015-reserve-spend-before-provider-attempts.md)) and live ranking.
+  Attempts are not persisted yet. The usage record is still one row per request.
