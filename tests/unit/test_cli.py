@@ -1,4 +1,5 @@
 from pathlib import Path
+from typing import Any
 
 import pytest
 from typer.testing import CliRunner
@@ -186,6 +187,30 @@ def test_serve_starts_with_keys_enabled(
     result = runner.invoke(app, ["serve", "--config", str(example_config_path)])
     assert result.exit_code == EXIT_OK
     assert len(no_uvicorn) == 1
+
+
+def test_serve_refuses_a_short_admin_token(
+    db: str, monkeypatch: pytest.MonkeyPatch, no_uvicorn: list[dict[str, object]]
+) -> None:
+    monkeypatch.setenv("PRISM_ADMIN_TOKEN", "short")
+    result = runner.invoke(app, ["serve"])
+    assert result.exit_code == EXIT_BAD_CONFIG
+    assert "PRISM_ADMIN_TOKEN must be at least 32 characters" in result.stderr
+    assert no_uvicorn == []
+
+
+@pytest.mark.parametrize("token", [None, "a" * 32])
+def test_serve_turns_the_admin_api_on_only_with_a_token(
+    db: str, monkeypatch: pytest.MonkeyPatch, token: str | None
+) -> None:
+    if token is None:
+        monkeypatch.delenv("PRISM_ADMIN_TOKEN", raising=False)
+    else:
+        monkeypatch.setenv("PRISM_ADMIN_TOKEN", token)
+    apps: list[Any] = []
+    monkeypatch.setattr("uvicorn.run", lambda web_app, **_: apps.append(web_app))
+    assert runner.invoke(app, ["serve"]).exit_code == EXIT_OK
+    assert (apps[0].state.admin is not None) is (token is not None)
 
 
 def test_budget_commands_create_and_list_a_team_budget(db: str) -> None:

@@ -39,7 +39,7 @@ flowchart TB
 
 Prism supports OpenAI-style chat, streaming, tool calls, and model listing. It can use hosted and private providers, retry failed requests, switch to another provider, and skip a target that has repeatedly failed. Routes can try targets in order, split traffic by weight, rotate through targets, or prefer targets with faster recent responses.
 
-Team keys, request and token limits, spend tracking, and exact-response caching are in the code. The current spend check looks at recorded spend. Two requests can still start before either records its charge. Usage records include the last target and the number of attempts. OpenTelemetry traces show each provider attempt with its outcome, tokens and cost. Prism reloads its YAML configuration when the file changes. A dashboard and versioned configuration with rollback are planned. [Current behavior and setup](../README.md) · [Original PRD](PRD.md)
+Team keys, request and token limits, spend tracking, and exact-response caching are in the code. The current spend check looks at recorded spend. Two requests can still start before either records its charge. Usage records include the last target and the number of attempts. OpenTelemetry traces show each provider attempt with its outcome, tokens and cost. Prism reloads its YAML configuration when the file changes. A read-only admin API reports usage, totals and budget spend. A dashboard and versioned configuration with rollback are planned. [Current behavior and setup](../README.md) · [Original PRD](PRD.md)
 
 ## Milestones and release gates
 

@@ -7,6 +7,284 @@
   },
   "item": [
     {
+      "id": "6f2cedf0-e9b2-5086-a4d7-1917b6051fec",
+      "name": "Admin",
+      "item": [
+        {
+          "id": "88b5ebb6-0e89-5831-abef-ebf95461447a",
+          "name": "List teams",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/admin/v1/teams",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "admin",
+                "v1",
+                "teams"
+              ]
+            },
+            "description": "",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "id": "52d51271-d85a-5ac8-9456-967e7c7375e2",
+          "name": "List virtual keys",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/admin/v1/keys",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "admin",
+                "v1",
+                "keys"
+              ],
+              "query": [
+                {
+                  "key": "team_id",
+                  "value": "string",
+                  "description": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Keys with their display prefix and status. Secrets are never returned.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "id": "f1c12719-3b07-5354-899d-c2c641ef899f",
+          "name": "List usage records",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/admin/v1/usage",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "admin",
+                "v1",
+                "usage"
+              ],
+              "query": [
+                {
+                  "key": "limit",
+                  "value": "100",
+                  "description": "",
+                  "disabled": true
+                },
+                {
+                  "key": "cursor",
+                  "value": "string",
+                  "description": "next_cursor from the previous page",
+                  "disabled": true
+                },
+                {
+                  "key": "since",
+                  "value": "2026-01-01T00:00:00Z",
+                  "description": "Start, inclusive. UTC if no offset.",
+                  "disabled": true
+                },
+                {
+                  "key": "until",
+                  "value": "2026-01-01T00:00:00Z",
+                  "description": "End, exclusive. UTC if no offset.",
+                  "disabled": true
+                },
+                {
+                  "key": "team_id",
+                  "value": "string",
+                  "description": "",
+                  "disabled": true
+                },
+                {
+                  "key": "key_id",
+                  "value": "string",
+                  "description": "",
+                  "disabled": true
+                },
+                {
+                  "key": "route",
+                  "value": "string",
+                  "description": "",
+                  "disabled": true
+                },
+                {
+                  "key": "status",
+                  "value": "string",
+                  "description": "\"success\", \"cancelled\" or an error kind",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "One record per request, newest first.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "id": "91adf904-cfcc-5183-af3b-6e59f2a27d8d",
+          "name": "Total usage and cost",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/admin/v1/usage/summary",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "admin",
+                "v1",
+                "usage",
+                "summary"
+              ],
+              "query": [
+                {
+                  "key": "group_by",
+                  "value": "team",
+                  "description": "",
+                  "disabled": true
+                },
+                {
+                  "key": "since",
+                  "value": "2026-01-01T00:00:00Z",
+                  "description": "Start, inclusive. UTC if no offset.",
+                  "disabled": true
+                },
+                {
+                  "key": "until",
+                  "value": "2026-01-01T00:00:00Z",
+                  "description": "End, exclusive. UTC if no offset.",
+                  "disabled": true
+                },
+                {
+                  "key": "team_id",
+                  "value": "string",
+                  "description": "",
+                  "disabled": true
+                },
+                {
+                  "key": "key_id",
+                  "value": "string",
+                  "description": "",
+                  "disabled": true
+                },
+                {
+                  "key": "route",
+                  "value": "string",
+                  "description": "",
+                  "disabled": true
+                },
+                {
+                  "key": "status",
+                  "value": "string",
+                  "description": "\"success\", \"cancelled\" or an error kind",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Requests, tokens and cost in total, or per group, largest cost first.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        },
+        {
+          "id": "d9215d58-c00b-5078-9e58-76b54ef23343",
+          "name": "List budgets and their spend",
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/admin/v1/budgets",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "admin",
+                "v1",
+                "budgets"
+              ],
+              "query": [
+                {
+                  "key": "scope",
+                  "value": "key",
+                  "description": "",
+                  "disabled": true
+                },
+                {
+                  "key": "scope_id",
+                  "value": "string",
+                  "description": "",
+                  "disabled": true
+                }
+              ]
+            },
+            "description": "Spend in the current period. A period that has ended shows zero until charged again.",
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{adminToken}}",
+                  "type": "string"
+                }
+              ]
+            }
+          },
+          "response": []
+        }
+      ]
+    },
+    {
       "id": "497089d4-8a6f-5cae-9c14-d18b0f84aa01",
       "name": "Health",
       "item": [
@@ -140,6 +418,12 @@
       "value": "",
       "type": "string",
       "description": "Prism virtual key sent as the bearer token"
+    },
+    {
+      "key": "adminToken",
+      "value": "",
+      "type": "string",
+      "description": "PRISM_ADMIN_TOKEN, sent to the /admin/v1 routes"
     }
   ]
 }

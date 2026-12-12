@@ -31,6 +31,7 @@ Teams that use several LLM providers often end up with provider SDKs scattered t
 | Governance | Teams and hashed virtual keys with allowed routes, expiry and revocation, managed with the CLI. Optional Redis cache shared by instances. |
 | Cost and usage | Model prices in the config and a US dollar cost for every request, from its token usage. A usage record for every request, written to the database in batches off the request path. |
 | Tracing | An OpenTelemetry span for every chat request and every provider attempt, with the route, target, outcome, tokens and cost. Exported over OTLP. |
+| Admin API | Read-only `/admin/v1` routes for teams, keys, usage records, usage totals and budget spend, behind a separate admin token. |
 | Storage | SQLite or PostgreSQL, with Alembic migrations |
 
 The full product specification is in the [product requirements document](docs/PRD.md).
@@ -224,6 +225,27 @@ Records never slow a request down. Each one goes into an in-memory queue, and a 
 
 Usage records need the database, so they are written whenever virtual keys are on. `prism serve --no-auth` records nothing.
 
+### Admin API
+
+Set `PRISM_ADMIN_TOKEN` to a long random secret (at least 32 characters) to turn on the read-only admin API. Send it as `Authorization: Bearer <token>`. Virtual keys never work on `/admin/v1`, and the admin token never works on `/v1`. Without the variable, every admin request returns `401`. `prism serve --no-auth` has no database, so the admin API stays off.
+
+| Endpoint | Returns |
+| --- | --- |
+| `GET /admin/v1/teams` | Every team, by name |
+| `GET /admin/v1/keys[?team_id=]` | Virtual keys with their display prefix, routes, limits and status (`active`, `expired` or `revoked`). Never the secret. |
+| `GET /admin/v1/usage` | Usage records, newest first. `limit` (1 to 1000, default 100) and `cursor` page through them: pass the previous page's `next_cursor`. |
+| `GET /admin/v1/usage/summary[?group_by=]` | Requests, successes, cache hits, tokens and cost in total, or per `team`, `key`, `route`, `provider`, `model` or `status`, largest cost first |
+| `GET /admin/v1/budgets[?scope=&scope_id=]` | Each budget's limit, spend in the current period, what remains, whether it is reached, and when it resets |
+
+Both usage endpoints take the same filters: `since` (inclusive), `until` (exclusive), `team_id`, `key_id`, `route` and `status`. Times without an offset are read as UTC.
+
+Dollar amounts are decimal strings, such as `"0.000015"`, so no precision is lost. Budget spend is read from the database, which every gateway updates when it settles a request. A budget whose period has ended shows zero spend and its next reset, even before anything is charged in the new period. See [ADR 0020](docs/adr/0020-read-only-admin-api.md).
+
+```bash
+curl -H "Authorization: Bearer $PRISM_ADMIN_TOKEN" \
+  "http://127.0.0.1:8000/admin/v1/usage/summary?group_by=team&since=2030-01-01T00:00:00Z"
+```
+
 ### Tracing
 
 Prism creates OpenTelemetry spans for `/v1/chat/completions`. To send them to a collector, install the `otel` extra and set the standard endpoint variable:
@@ -322,6 +344,7 @@ Revoking a key takes effect within about 2 seconds: every instance checks the da
 | `PRISM_DATABASE_URL` | SQLAlchemy database URL. For PostgreSQL, install the `postgres` extra and use `postgresql+asyncpg://...` | `sqlite+aiosqlite:///./prism.db` |
 | `PRISM_KEY_PEPPER` | Secret used to hash virtual keys, at least 32 characters. Required unless the server runs with `--no-auth`. | none |
 | `PRISM_REDIS_URL` | Redis URL, for running more than one instance. Install the `redis` extra (`pip install 'prismgw[redis]'`). | none (in-memory) |
+| `PRISM_ADMIN_TOKEN` | Turns on the read-only admin API. At least 32 characters. See [Admin API](#admin-api). | none (admin API off) |
 | `OTEL_EXPORTER_OTLP_ENDPOINT` | OTLP/HTTP collector to send traces to. Install the `otel` extra. See [Tracing](#tracing). | none (no export) |
 | Provider keys | Any variable that the config file names, for example `GROQ_KEY_1` | none |
 
@@ -351,12 +374,13 @@ Each gateway checks its YAML file for changes every 250 ms when started with `pr
 | `GET /readyz` | Readiness check: version and loaded provider and route counts |
 | `POST /v1/chat/completions` | OpenAI chat completions, with SSE streaming and tool calls. Needs a virtual key. |
 | `GET /v1/models` | The routes the virtual key may use |
+| `GET /admin/v1/...` | Read-only teams, keys, usage and budgets. Needs the admin token. See [Admin API](#admin-api). |
 
 ## Architecture
 
 ![Prism architecture](docs/diagrams/architecture.svg)
 
-The diagram shows the target design. Today the data plane loads and watches its YAML config, checks virtual keys against the database through an in-memory or Redis cache, and writes usage records in batches. The admin API, dashboard and coordinated config rollout are planned.
+The diagram shows the target design. Today the data plane loads and watches its YAML config, checks virtual keys against the database through an in-memory or Redis cache, and writes usage records in batches. A read-only admin API reports usage and budgets. Admin writes, the dashboard and coordinated config rollout are planned.
 
 Each request passes through five stages: authenticate (virtual key), pre-process (plugins), route, call the provider, post-process. Every failure is classified. It is then retried, failed over to the next target, or returned to the client as a standard OpenAI error object.
 
@@ -426,14 +450,15 @@ To use them:
 
 1. In Postman, choose **Import** and select both files.
 2. Select the **Prism (Local)** environment in the top-right corner.
-3. Set `virtualKey` to your Prism virtual key. It's stored as a secret, so Postman masks it.
+3. Set `virtualKey` to your Prism virtual key, and `adminToken` to `PRISM_ADMIN_TOKEN` if you use the admin requests. Both are stored as secrets, so Postman masks them.
 
 | Variable | Default | Purpose |
 | --- | --- | --- |
 | `baseUrl` | `http://127.0.0.1:8000` | Address of the gateway |
-| `virtualKey` | empty | Bearer token sent with authenticated requests |
+| `virtualKey` | empty | Bearer token sent with `/v1` requests |
+| `adminToken` | empty | Bearer token sent with `/admin/v1` requests |
 
-Don't put your key into the files before committing them. Set it only in Postman.
+Don't put your key or token into the files before committing them. Set them only in Postman.
 
 To add another environment, such as staging, add an entry to `ENVIRONMENTS` in [`scripts/generate_postman.py`](scripts/generate_postman.py) and run `make postman`.
 
@@ -453,13 +478,14 @@ An adapter is complete when it passes the full contract suite.
 ```text
 src/prism/
 ├── api/           HTTP routes (/v1/chat/completions, /v1/models), request IDs, request spans
+│   └── admin/         read-only /admin/v1 routes, admin token check, response bodies
 ├── core/          types, errors, gateway pipeline, key pools, circuit breakers, pricing
 │   ├── policies/      routing policy contract, one file per policy, and the registry that picks one
-│   ├── governance/    virtual key and team rules, key hashing, cache and authentication
-│   └── usage/         usage records, the sink contract and the batching recorder
+│   ├── governance/    virtual key and team rules, key hashing, cache and authentication, admin token, budget status
+│   └── usage/         usage records, the sink and query contracts, and the batching recorder
 ├── providers/     adapter contract, OpenAI-compatible, Anthropic and Gemini adapters, registry
 ├── plugins/       plugin contract
-├── store/         database models, migrations, team and key management, Redis key cache, usage sink
+├── store/         database models, migrations, team and key management, Redis key cache, usage sink and queries
 ├── telemetry/     OpenTelemetry exporter setup, span attributes, and the tracing attempt observer
 ├── config.py      configuration schema and loader
 ├── main.py        ASGI application

@@ -134,7 +134,13 @@ def serve(
     """Start the gateway."""
     import uvicorn
 
-    from prism.main import build_governance, build_usage_recorder, connect_database, create_app
+    from prism.main import (
+        build_admin,
+        build_governance,
+        build_usage_recorder,
+        connect_database,
+        create_app,
+    )
     from prism.telemetry.setup import TracingSetupError, configure_tracing
 
     if no_auth and not _is_loopback(host):
@@ -150,13 +156,21 @@ def serve(
     except TracingSetupError as exc:
         typer.echo(str(exc), err=True)
         raise typer.Exit(EXIT_BAD_CONFIG) from exc
-    database = governance = usage = None
+    database = governance = usage = admin = None
     if not no_auth:
         _pepper_or_exit()
         _require_migrated(_database_url(None))
         database = connect_database(os.environ)
         governance = build_governance(os.environ, database)
         usage = build_usage_recorder(database)
+        try:
+            admin = build_admin(os.environ, database)
+        except ValueError as exc:
+            typer.echo(
+                f"{exc}\nSet it to a long random secret, or unset it to turn the admin API off.",
+                err=True,
+            )
+            raise typer.Exit(EXIT_BAD_CONFIG) from exc
     try:
         web_app = create_app(
             loaded,
@@ -166,6 +180,7 @@ def serve(
             auth_disabled=no_auth,
             config_path=config,
             tracing=tracing,
+            admin=admin,
         )
     except ConfigError as exc:
         typer.echo(f"Config is not valid:\n{exc}", err=True)

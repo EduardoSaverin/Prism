@@ -16,6 +16,8 @@ from fastapi.responses import JSONResponse
 
 from prism import __version__
 from prism.api import openai as openai_api
+from prism.api.admin import routes as admin_api
+from prism.api.admin.services import AdminServices
 from prism.api.request_ids import request_id
 from prism.api.tracing import ChatTracingMiddleware
 from prism.config import PrismConfig, load_config
@@ -127,6 +129,27 @@ def build_governance(environ: Mapping[str, str], database: Database) -> Governan
     )
 
 
+def build_admin(environ: Mapping[str, str], database: Database) -> AdminServices | None:
+    """The read-only admin API over the database, or None when PRISM_ADMIN_TOKEN is not set.
+
+    Raises ValueError when the token is set but too short.
+    """
+    if not environ.get("PRISM_ADMIN_TOKEN"):
+        return None
+    from prism.core.governance.admin_token import AdminToken
+    from prism.store.budgets import SqlBudgetStore
+    from prism.store.teams_and_keys import SqlTeamsAndKeys
+    from prism.store.usage_query import SqlUsageQuery
+
+    sessions = database.sessions
+    return AdminServices(
+        AdminToken(environ["PRISM_ADMIN_TOKEN"]),
+        SqlUsageQuery(sessions),
+        SqlBudgetStore(sessions),
+        SqlTeamsAndKeys(sessions),
+    )
+
+
 def build_usage_recorder(database: Database) -> BatchingUsageRecorder:
     """Write usage records to the usage_events table in batches."""
     from prism.store.usage import SqlUsageSink
@@ -145,6 +168,7 @@ def create_app(
     environ: Mapping[str, str] | None = None,
     config_path: Path | None = None,
     tracing: Tracing | None = None,
+    admin: AdminServices | None = None,
 ) -> FastAPI:
     """Build the app. Pass a config path to watch it for changes.
 
@@ -152,6 +176,7 @@ def create_app(
     governance, /v1 refuses every request, unless `auth_disabled` is set.
     With a `usage` recorder, every /v1/chat/completions request leaves a usage record.
     `tracing` defaults to the global (usually no-op) OpenTelemetry tracer.
+    Without `admin`, every /admin/v1 request is refused.
     """
     env = os.environ if environ is None else environ
     if config is None and config_path is not None:
@@ -190,6 +215,7 @@ def create_app(
     app.state.response_cache = governance.response_cache if governance else InMemoryResponseCache()
     app.state.usage = usage
     app.state.auth_disabled = auth_disabled
+    app.state.admin = admin
 
     @app.exception_handler(PrismError)
     async def _prism_error(request: Request, exc: PrismError) -> JSONResponse:
@@ -221,6 +247,7 @@ def create_app(
         }
 
     app.include_router(openai_api.router)
+    app.include_router(admin_api.router)
     return app
 
 
@@ -230,7 +257,8 @@ def app_from_env() -> FastAPI:
     PRISM_CONFIG names the config file. Virtual keys are checked against
     PRISM_DATABASE_URL using PRISM_KEY_PEPPER, with PRISM_REDIS_URL as a shared
     cache when it is set. Usage records go to the same database. Traces go to
-    OTEL_EXPORTER_OTLP_ENDPOINT when it is set.
+    OTEL_EXPORTER_OTLP_ENDPOINT when it is set. PRISM_ADMIN_TOKEN turns on the
+    read-only admin API.
     """
     path = os.environ.get("PRISM_CONFIG")
     database = connect_database(os.environ)
@@ -240,4 +268,5 @@ def app_from_env() -> FastAPI:
         usage=build_usage_recorder(database),
         database=database,
         tracing=configure_tracing(os.environ),
+        admin=build_admin(os.environ, database),
     )

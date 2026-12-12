@@ -41,7 +41,9 @@ class Variable:
 VARIABLES = (
     Variable("baseUrl", "http://127.0.0.1:8000", "Address of the Prism gateway"),
     Variable("virtualKey", "", "Prism virtual key sent as the bearer token", secret=True),
+    Variable("adminToken", "", "PRISM_ADMIN_TOKEN, sent to the /admin/v1 routes", secret=True),
 )
+ADMIN_SCHEME = "AdminToken"
 
 ENVIRONMENTS: dict[str, dict[str, str]] = {
     "Local": {},
@@ -170,9 +172,19 @@ def _request(path: str, method: str, operation: JSONDict, spec: JSONDict) -> JSO
             "options": {"raw": {"language": "json"}},
         }
 
-    if not operation.get("security", spec.get("security")):
+    security = operation.get("security", spec.get("security"))
+    if not security:
         request["auth"] = {"type": "noauth"}
+    elif any(ADMIN_SCHEME in requirement for requirement in security):
+        request["auth"] = _bearer("adminToken")
     return request
+
+
+def _bearer(variable: str) -> JSONDict:
+    return {
+        "type": "bearer",
+        "bearer": [{"key": "token", "value": f"{{{{{variable}}}}}", "type": "string"}],
+    }
 
 
 def build_collection(spec: JSONDict) -> JSONDict:
@@ -206,10 +218,7 @@ def build_collection(spec: JSONDict) -> JSONDict:
             {"id": _stable_id("folder", folder), "name": folder, "item": items}
             for folder, items in sorted(folders.items())
         ],
-        "auth": {
-            "type": "bearer",
-            "bearer": [{"key": "token", "value": "{{virtualKey}}", "type": "string"}],
-        },
+        "auth": _bearer("virtualKey"),
         "variable": [
             {"key": v.key, "value": v.default, "type": "string", "description": v.description}
             for v in VARIABLES
