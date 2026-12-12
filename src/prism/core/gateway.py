@@ -23,7 +23,7 @@ from anyio import CancelScope
 
 from prism.config import PrismConfig, RouteConfig
 from prism.core.context import RequestContext
-from prism.core.errors import ErrorKind, PrismError, RequestNotSentError
+from prism.core.errors import TARGET_LIMIT_KINDS, ErrorKind, PrismError, RequestNotSentError
 from prism.core.keys import KeyPool, NoUsableKeyError, key_id
 from prism.core.observability import NO_OBSERVER, Attempt, AttemptObserver, AttemptOutcome
 from prism.core.policies.base import RoutingPolicy
@@ -120,10 +120,13 @@ class _ProviderStream:
 class _Attempts:
     count: int = 0
     last_error: PrismError | None = None
+    last_outage: PrismError | None = None
     rate_limit_waits: list[float] = field(default_factory=lambda: [])
 
     def record(self, error: PrismError) -> None:
         self.last_error = error
+        if error.kind not in TARGET_LIMIT_KINDS:
+            self.last_outage = error
         if error.kind is ErrorKind.RATE_LIMITED and error.retry_after_s is not None:
             self.rate_limit_waits.append(error.retry_after_s)
 
@@ -458,7 +461,9 @@ class Gateway:
 
     @staticmethod
     def _final_error(route: RouteRuntime, attempts: _Attempts) -> PrismError:
-        error = attempts.last_error
+        # A target that was down might have served the request, so its error is
+        # the honest answer. Report a model limit only when every target hit one.
+        error = attempts.last_outage or attempts.last_error
         if error is None:
             return PrismError(
                 ErrorKind.UPSTREAM_UNAVAILABLE,

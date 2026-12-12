@@ -12,6 +12,7 @@ from starlette.requests import ClientDisconnect
 from starlette.types import Message, Receive, Scope, Send
 
 from prism.config import ConfigError, PrismConfig, load_config, parse_config
+from prism.core.errors import ErrorKind
 from prism.core.gateway import Gateway
 from prism.core.governance.keys import (
     Authenticator,
@@ -444,6 +445,73 @@ async def test_end_to_end_through_a_real_adapter() -> None:
     assert "".join(c["choices"][0]["delta"].get("content", "") for c in chunks) == "real stream"
     assert all("usage" not in c for c in chunks)
     assert events[-1] == "[DONE]"
+
+
+def _anthropic_says_too_long(request: httpx.Request) -> httpx.Response:
+    if request.url.host == "api.anthropic.com":
+        error = {"type": "invalid_request_error", "message": "prompt is too long: 9 > 8 maximum"}
+        return httpx.Response(400, json={"type": "error", "error": error})
+    return _upstream(request)
+
+
+async def test_a_prompt_too_long_for_one_provider_is_answered_by_the_next() -> None:
+    from prism.providers.anthropic import AnthropicAdapter
+    from prism.providers.openai_compat import OpenAICompatAdapter
+    from prism.providers.registry import PRESETS
+
+    config = parse_config(
+        {
+            "providers": [
+                {"id": "claude", "kind": "anthropic", "keys": [{"env": "ANTHROPIC"}]},
+                {"id": "groq", "kind": "groq", "keys": [{"env": "GROQ"}]},
+            ],
+            "routes": [
+                {
+                    "name": "chat",
+                    "targets": [
+                        {"provider": "claude", "model": "claude-small"},
+                        {"provider": "groq", "model": "llama-test"},
+                    ],
+                }
+            ],
+        }
+    )
+    upstream = httpx.AsyncClient(transport=httpx.MockTransport(_anthropic_says_too_long))
+
+    def adapter(provider: Any) -> Any:
+        if provider.id == "claude":
+            return AnthropicAdapter(provider.id, client=upstream)
+        return OpenAICompatAdapter(provider.id, PRESETS[provider.kind], client=upstream)
+
+    gateway = build_gateway(
+        config, {"ANTHROPIC": "a-secret", "GROQ": "groq-secret"}, adapter_factory=adapter
+    )
+    async with client_for(create_app(config, gateway=gateway, auth_disabled=True)) as client:
+        plain = await client.post("/v1/chat/completions", json=BODY)
+        streamed = await client.post("/v1/chat/completions", json={**BODY, "stream": True})
+    await upstream.aclose()
+
+    assert plain.status_code == 200
+    assert plain.headers["x-prism-provider"] == "groq"
+    assert plain.json()["choices"][0]["message"]["content"] == "real hello"
+    assert streamed.status_code == 200
+    assert streamed.headers["x-prism-provider"] == "groq"
+
+
+async def test_a_prompt_too_long_for_every_provider_is_a_400_clients_recognise() -> None:
+    def too_long() -> FakeProviderError:
+        return FakeProviderError(400, "prompt is too long", kind=ErrorKind.CONTEXT_TOO_LONG)
+
+    a = ScriptedAdapter("a", errors=[too_long()])
+    b = ScriptedAdapter("b", errors=[too_long()])
+    async with client_for(app_with(a, b)) as client:
+        response = await client.post("/v1/chat/completions", json=BODY)
+    assert response.status_code == 400
+    assert response.json()["error"] == {
+        "message": "prompt is too long",
+        "type": "invalid_request_error",
+        "code": "context_length_exceeded",
+    }
 
 
 async def test_the_app_starts_and_stops_governance_services() -> None:

@@ -19,6 +19,7 @@ from typing import Any, cast
 import httpx
 
 from prism.core.errors import ErrorKind, RequestNotSentError
+from prism.providers.model_limits import model_limit
 
 MAX_ERROR_MESSAGE_CHARS = 500
 
@@ -92,7 +93,11 @@ class UpstreamProtocolError(UpstreamError):
 
 
 class UnsupportedRequestError(UpstreamError, RequestNotSentError):
-    """The adapter rejected the payload before sending it."""
+    """This adapter cannot express the request, though another provider might."""
+
+
+class MalformedRequestError(UpstreamError, RequestNotSentError):
+    """The adapter found the request itself broken before sending it."""
 
 
 def classify_status(status: int) -> ErrorKind:
@@ -100,7 +105,11 @@ def classify_status(status: int) -> ErrorKind:
         return ErrorKind.RATE_LIMITED
     if status in (401, 402, 403):
         return ErrorKind.AUTH_FAILED
-    if status in (400, 404, 409, 413, 415, 422):
+    if status == 404:
+        return ErrorKind.UPSTREAM_MODEL_NOT_FOUND
+    if status == 413:
+        return ErrorKind.TARGET_UNSUITABLE
+    if status in (400, 409, 415, 422):
         return ErrorKind.INVALID_REQUEST
     if status in (408, 424, 498, 499) or status >= 500:
         return ErrorKind.UPSTREAM_UNAVAILABLE
@@ -110,18 +119,27 @@ def classify_status(status: int) -> ErrorKind:
 def classify_http_error(exc: Exception) -> ErrorKind:
     """Map an exception raised by an HTTP adapter to a Prism error kind."""
     if isinstance(exc, UpstreamHTTPError):
-        return exc.kind or classify_status(exc.status)
+        return _refine(exc.kind or classify_status(exc.status), exc.body, exc.message)
     if isinstance(exc, UpstreamStreamError):
-        return exc.kind
+        return _refine(exc.kind, None, str(exc))
     if isinstance(exc, ContentBlockedError):
         return ErrorKind.CONTENT_BLOCKED
     if isinstance(exc, UnsupportedRequestError):
+        return ErrorKind.TARGET_UNSUITABLE
+    if isinstance(exc, MalformedRequestError):
         return ErrorKind.INVALID_REQUEST
     if isinstance(exc, UpstreamTimeoutError | UpstreamConnectionError | UpstreamProtocolError):
         return ErrorKind.UPSTREAM_UNAVAILABLE
     if isinstance(exc, httpx.TimeoutException | httpx.TransportError):
         return ErrorKind.UPSTREAM_UNAVAILABLE
     return ErrorKind.INTERNAL_ERROR
+
+
+def _refine(kind: ErrorKind, body: Any, message: str) -> ErrorKind:
+    """Turn an invalid request into a model limit when the provider says it was one."""
+    if kind is not ErrorKind.INVALID_REQUEST:
+        return kind
+    return model_limit(body, message) or kind
 
 
 def parse_retry_after(headers: Mapping[str, str], now: float | None = None) -> float | None:

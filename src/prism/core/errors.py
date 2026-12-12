@@ -17,6 +17,9 @@ class ErrorKind(StrEnum):
     RATE_LIMIT_UNAVAILABLE = "rate_limit_unavailable"
     UPSTREAM_UNAVAILABLE = "upstream_unavailable"
     INVALID_REQUEST = "invalid_request"
+    CONTEXT_TOO_LONG = "context_too_long"
+    TARGET_UNSUITABLE = "target_unsuitable"
+    UPSTREAM_MODEL_NOT_FOUND = "upstream_model_not_found"
     AUTH_FAILED = "auth_failed"
     CONTENT_BLOCKED = "content_blocked"
     BUDGET_UNAVAILABLE = "budget_unavailable"
@@ -50,6 +53,15 @@ POLICIES: dict[ErrorKind, ErrorPolicy] = {
     ErrorKind.INVALID_REQUEST: ErrorPolicy(
         False, False, 400, "invalid_request_error", "invalid_request"
     ),
+    ErrorKind.CONTEXT_TOO_LONG: ErrorPolicy(
+        False, True, 400, "invalid_request_error", "context_length_exceeded"
+    ),
+    ErrorKind.TARGET_UNSUITABLE: ErrorPolicy(
+        False, True, 400, "invalid_request_error", "unsupported_by_model"
+    ),
+    ErrorKind.UPSTREAM_MODEL_NOT_FOUND: ErrorPolicy(
+        False, True, 502, "upstream_error", "upstream_model_not_found", hide_provider_message=True
+    ),
     ErrorKind.AUTH_FAILED: ErrorPolicy(
         False, True, 502, "upstream_error", "upstream_auth_failed", hide_provider_message=True
     ),
@@ -73,6 +85,8 @@ POLICIES: dict[ErrorKind, ErrorPolicy] = {
     ),
     ErrorKind.INTERNAL_ERROR: ErrorPolicy(False, False, 500, "internal_error", "internal_error"),
 }
+
+TARGET_LIMIT_KINDS = frozenset({ErrorKind.CONTEXT_TOO_LONG, ErrorKind.TARGET_UNSUITABLE})
 
 GENERIC_UPSTREAM_MESSAGE = "The upstream provider returned an error."
 

@@ -18,6 +18,7 @@ from prism.providers.base import ProviderAdapter
 from prism.providers.gemini import GeminiAdapter
 from prism.providers.http import (
     ContentBlockedError,
+    MalformedRequestError,
     SSEEvent,
     UnsupportedRequestError,
     UpstreamConnectionError,
@@ -574,6 +575,23 @@ async def test_anthropic_rejects_requests_it_cannot_express(fields: dict[str, An
     upstream, adapter = anthropic()
     with pytest.raises(UnsupportedRequestError) as caught:
         await adapter.chat(request(**fields), TARGET, KEY)
+    assert adapter.classify_error(caught.value) is ErrorKind.TARGET_UNSUITABLE
+    assert upstream.requests == []
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {"tools": [{"type": "function", "function": {"description": "no name"}}]},
+        {"tool_choice": {"type": "function", "function": {}}},
+    ],
+)
+async def test_anthropic_stops_a_request_that_is_broken_for_every_provider(
+    fields: dict[str, Any],
+) -> None:
+    upstream, adapter = anthropic()
+    with pytest.raises(MalformedRequestError) as caught:
+        await adapter.chat(request(**fields), TARGET, KEY)
     assert adapter.classify_error(caught.value) is ErrorKind.INVALID_REQUEST
     assert upstream.requests == []
 
@@ -791,7 +809,8 @@ async def test_anthropic_spend_limit_is_an_auth_failure() -> None:
     ("status", "error_type", "kind"),
     [
         (400, "billing_error", ErrorKind.AUTH_FAILED),
-        (413, "request_too_large", ErrorKind.INVALID_REQUEST),
+        (413, "request_too_large", ErrorKind.TARGET_UNSUITABLE),
+        (404, "not_found_error", ErrorKind.UPSTREAM_MODEL_NOT_FOUND),
         (429, "rate_limit_error", ErrorKind.RATE_LIMITED),
         (529, "overloaded_error", ErrorKind.UPSTREAM_UNAVAILABLE),
         (418, "brand_new_error", ErrorKind.INTERNAL_ERROR),
@@ -806,6 +825,23 @@ async def test_anthropic_error_types(status: int, error_type: str, kind: ErrorKi
         await adapter.chat(request(), TARGET, KEY)
     assert caught.value.message == "nope"
     assert adapter.classify_error(caught.value) is kind
+
+
+async def test_anthropic_reports_a_prompt_too_long_for_the_model() -> None:
+    upstream, adapter = anthropic()
+    upstream.respond_error(
+        400,
+        {
+            "type": "error",
+            "error": {
+                "type": "invalid_request_error",
+                "message": "prompt is too long: 210000 tokens > 200000 maximum",
+            },
+        },
+    )
+    with pytest.raises(UpstreamHTTPError) as caught:
+        await adapter.chat(request(), TARGET, KEY)
+    assert adapter.classify_error(caught.value) is ErrorKind.CONTEXT_TOO_LONG
 
 
 # ---------- Gemini ----------
@@ -1332,9 +1368,9 @@ def test_extract_error_message_truncates_long_messages() -> None:
         (402, ErrorKind.AUTH_FAILED),
         (403, ErrorKind.AUTH_FAILED),
         (400, ErrorKind.INVALID_REQUEST),
-        (404, ErrorKind.INVALID_REQUEST),
+        (404, ErrorKind.UPSTREAM_MODEL_NOT_FOUND),
         (409, ErrorKind.INVALID_REQUEST),
-        (413, ErrorKind.INVALID_REQUEST),
+        (413, ErrorKind.TARGET_UNSUITABLE),
         (415, ErrorKind.INVALID_REQUEST),
         (422, ErrorKind.INVALID_REQUEST),
         (408, ErrorKind.UPSTREAM_UNAVAILABLE),
@@ -1360,7 +1396,18 @@ def test_classify_status(status: int, kind: ErrorKind) -> None:
         (UpstreamHTTPError(500, "x", kind=ErrorKind.AUTH_FAILED), ErrorKind.AUTH_FAILED),
         (UpstreamStreamError("x", ErrorKind.RATE_LIMITED), ErrorKind.RATE_LIMITED),
         (ContentBlockedError("x"), ErrorKind.CONTENT_BLOCKED),
-        (UnsupportedRequestError("x"), ErrorKind.INVALID_REQUEST),
+        (UnsupportedRequestError("x"), ErrorKind.TARGET_UNSUITABLE),
+        (MalformedRequestError("x"), ErrorKind.INVALID_REQUEST),
+        (UpstreamHTTPError(400, "prompt is too long"), ErrorKind.CONTEXT_TOO_LONG),
+        (UpstreamHTTPError(400, "bad tool schema"), ErrorKind.INVALID_REQUEST),
+        (
+            UpstreamStreamError("prompt is too long", ErrorKind.INVALID_REQUEST),
+            ErrorKind.CONTEXT_TOO_LONG,
+        ),
+        (
+            UpstreamHTTPError(400, "too long", kind=ErrorKind.AUTH_FAILED),
+            ErrorKind.AUTH_FAILED,
+        ),
         (UpstreamTimeoutError("x"), ErrorKind.UPSTREAM_UNAVAILABLE),
         (UpstreamConnectionError("x"), ErrorKind.UPSTREAM_UNAVAILABLE),
         (UpstreamProtocolError("x"), ErrorKind.UPSTREAM_UNAVAILABLE),
@@ -1416,3 +1463,38 @@ def test_every_openai_compatible_kind_has_a_preset() -> None:
 def test_github_models_is_retired() -> None:
     with pytest.raises(ConfigError, match="retired"):
         build_adapter(provider(ProviderKind.GITHUB_MODELS))
+
+
+async def test_openai_reports_a_context_too_long_by_its_code() -> None:
+    upstream, adapter = openai_compat(ProviderKind.OPENAI)
+    upstream.respond_error(
+        400,
+        {
+            "error": {
+                "message": "Input is too long for this model.",
+                "type": "invalid_request_error",
+                "code": "context_length_exceeded",
+            }
+        },
+    )
+    with pytest.raises(UpstreamHTTPError) as caught:
+        await adapter.chat(request(), TARGET, KEY)
+    assert adapter.classify_error(caught.value) is ErrorKind.CONTEXT_TOO_LONG
+
+
+async def test_gemini_reports_an_input_too_long_for_the_model() -> None:
+    upstream, adapter = gemini()
+    upstream.respond_error(
+        400,
+        {
+            "error": {
+                "code": 400,
+                "message": "The input token count (1200000) exceeds the maximum number of "
+                "tokens allowed (1048576).",
+                "status": "INVALID_ARGUMENT",
+            }
+        },
+    )
+    with pytest.raises(UpstreamHTTPError) as caught:
+        await adapter.chat(request(), TARGET, KEY)
+    assert adapter.classify_error(caught.value) is ErrorKind.CONTEXT_TOO_LONG

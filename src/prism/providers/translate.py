@@ -7,7 +7,7 @@ import re
 from typing import Any
 
 from prism.core.types import ChatMessage
-from prism.providers.http import UnsupportedRequestError, obj
+from prism.providers.http import MalformedRequestError, UnsupportedRequestError, obj
 
 _DATA_URL = re.compile(r"^data:(?P<mime>[\w.+-]+/[\w.+-]+);base64,(?P<data>.+)$", re.DOTALL)
 
@@ -85,6 +85,6 @@ def function_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
             raise UnsupportedRequestError(f"tool type '{tool.get('type')}' is not supported")
         function = obj(tool.get("function"))
         if not function.get("name"):
-            raise UnsupportedRequestError("every tool needs a function name")
+            raise MalformedRequestError("every tool needs a function name")
         result.append(function)
     return result

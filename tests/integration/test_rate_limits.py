@@ -143,7 +143,7 @@ async def test_tpm_blocks_with_rpm_remaining_and_refunds_unused_tokens(
 @pytest.mark.parametrize("stream", [False, True])
 @pytest.mark.parametrize(
     ("failure", "expected_status"),
-    [("validation", 400), ("connection", 502), ("timeout", 504), ("timeout_then_validation", 400)],
+    [("validation", 400), ("connection", 502), ("timeout", 504), ("timeout_then_validation", 504)],
 )
 async def test_tpm_refund_depends_on_whether_any_attempt_may_have_sent(
     tmp_path: Path, stream: bool, failure: str, expected_status: int

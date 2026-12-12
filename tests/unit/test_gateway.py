@@ -91,6 +91,62 @@ async def test_an_invalid_request_is_not_retried_or_failed_over() -> None:
     assert b.calls == []
 
 
+def too_long() -> FakeProviderError:
+    return FakeProviderError(400, "prompt is too long", kind=ErrorKind.CONTEXT_TOO_LONG)
+
+
+async def test_a_prompt_too_long_for_one_model_moves_to_the_next() -> None:
+    a = ScriptedAdapter("a", errors=[too_long()])
+    b = ScriptedAdapter("b", reply="from b")
+    config = config_for(
+        ["a", "b"],
+        [route("chat", "a", "b")],
+        circuit_breaker={"failure_threshold": 1, "cooldown_s": 30},
+    )
+    h = build(config, {"a": a, "b": b})
+    req = chat_request()
+    result = await h.gateway.chat(req, ctx_for(req))
+    assert result.response.text == "from b"
+    assert (len(a.calls), result.attempts) == (1, 2)
+    assert h.sleeps.delays == []
+    assert h.gateway.breakers.get("a", "a-model").state is BreakerState.CLOSED
+
+
+async def test_a_prompt_too_long_for_every_model_is_a_400() -> None:
+    a = ScriptedAdapter("a", errors=[too_long()])
+    b = ScriptedAdapter("b", errors=[too_long()])
+    h = build(config_for(["a", "b"], [route("chat", "a", "b")]), {"a": a, "b": b})
+    req = chat_request()
+    with pytest.raises(PrismError) as caught:
+        await h.gateway.chat(req, ctx_for(req))
+    assert caught.value.kind is ErrorKind.CONTEXT_TOO_LONG
+    assert caught.value.http_status == 400
+    assert caught.value.client_message == "prompt is too long"
+
+
+@pytest.mark.parametrize("down_first", [True, False])
+async def test_an_outage_is_reported_over_a_model_limit(down_first: bool) -> None:
+    down = [FakeProviderError(503)] * 3
+    a = ScriptedAdapter("a", errors=down if down_first else [too_long()])
+    b = ScriptedAdapter("b", errors=[too_long()] if down_first else down)
+    h = build(config_for(["a", "b"], [route("chat", "a", "b")]), {"a": a, "b": b})
+    req = chat_request()
+    with pytest.raises(PrismError) as caught:
+        await h.gateway.chat(req, ctx_for(req))
+    assert caught.value.kind is ErrorKind.UPSTREAM_UNAVAILABLE
+    assert caught.value.http_status == 502
+
+
+async def test_a_model_the_provider_does_not_know_moves_to_the_next() -> None:
+    a = ScriptedAdapter("a", errors=[FakeProviderError(404, "no such model")])
+    b = ScriptedAdapter("b", reply="from b")
+    h = build(config_for(["a", "b"], [route("chat", "a", "b")]), {"a": a, "b": b})
+    req = chat_request()
+    result = await h.gateway.chat(req, ctx_for(req))
+    assert result.response.text == "from b"
+    assert len(a.calls) == 1
+
+
 async def test_an_unknown_route_is_a_404() -> None:
     h = build(config_for(["a"], [route("chat", "a")]), {"a": ScriptedAdapter("a")})
     req = chat_request("nope")

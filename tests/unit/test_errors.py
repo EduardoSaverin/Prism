@@ -7,6 +7,9 @@ TABLE = [
     (ErrorKind.RATE_LIMIT_UNAVAILABLE, False, False, 503, "rate_limit_unavailable"),
     (ErrorKind.UPSTREAM_UNAVAILABLE, True, True, 502, "upstream_unavailable"),
     (ErrorKind.INVALID_REQUEST, False, False, 400, "invalid_request"),
+    (ErrorKind.CONTEXT_TOO_LONG, False, True, 400, "context_length_exceeded"),
+    (ErrorKind.TARGET_UNSUITABLE, False, True, 400, "unsupported_by_model"),
+    (ErrorKind.UPSTREAM_MODEL_NOT_FOUND, False, True, 502, "upstream_model_not_found"),
     (ErrorKind.AUTH_FAILED, False, True, 502, "upstream_auth_failed"),
     (ErrorKind.CONTENT_BLOCKED, False, False, 400, "content_policy"),
     (ErrorKind.BUDGET_EXCEEDED, False, False, 429, "budget_exceeded"),
@@ -68,3 +71,19 @@ def test_retry_after_header_is_at_least_one_second() -> None:
         "Retry-After": "12"
     }
     assert PrismError(ErrorKind.RATE_LIMITED, "x").headers() == {}
+
+
+def test_a_missing_upstream_model_hides_the_provider_message() -> None:
+    error = PrismError(ErrorKind.UPSTREAM_MODEL_NOT_FOUND, "model gpt-x not found for org-1")
+    assert error.to_openai_error()["error"]["message"] == GENERIC_UPSTREAM_MESSAGE
+
+
+def test_a_context_too_long_uses_the_code_openai_clients_check() -> None:
+    error = PrismError(ErrorKind.CONTEXT_TOO_LONG, "prompt is too long")
+    assert error.to_openai_error() == {
+        "error": {
+            "message": "prompt is too long",
+            "type": "invalid_request_error",
+            "code": "context_length_exceeded",
+        }
+    }

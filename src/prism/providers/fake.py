@@ -35,11 +35,13 @@ class FakeProviderError(Exception):
         *,
         timeout: bool = False,
         content_blocked: bool = False,
+        kind: ErrorKind | None = None,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.timeout = timeout
         self.content_blocked = content_blocked
+        self.kind = kind
 
 
 @dataclass
@@ -115,6 +117,8 @@ class FakeAdapter:
     def classify_error(self, exc: Exception) -> ErrorKind:
         if not isinstance(exc, FakeProviderError):
             return ErrorKind.INTERNAL_ERROR
+        if exc.kind is not None:
+            return exc.kind
         if exc.content_blocked:
             return ErrorKind.CONTENT_BLOCKED
         if exc.timeout or exc.status is None:
@@ -123,7 +127,9 @@ class FakeAdapter:
             return ErrorKind.RATE_LIMITED
         if exc.status in (401, 403):
             return ErrorKind.AUTH_FAILED
-        if exc.status in (400, 404, 422):
+        if exc.status == 404:
+            return ErrorKind.UPSTREAM_MODEL_NOT_FOUND
+        if exc.status in (400, 422):
             return ErrorKind.INVALID_REQUEST
         if exc.status >= 500:
             return ErrorKind.UPSTREAM_UNAVAILABLE

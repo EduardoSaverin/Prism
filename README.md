@@ -27,7 +27,7 @@ Teams that use several LLM providers often end up with provider SDKs scattered t
 | --- | --- |
 | API | `/v1/chat/completions` with SSE streaming and tool calls, and `/v1/models`, in the OpenAI format |
 | Providers | OpenAI, Anthropic, Gemini, Groq, Mistral, Cerebras, NVIDIA NIM, Cloudflare Workers AI, Ollama, and any OpenAI-compatible server (vLLM, llama.cpp, LM Studio) |
-| Routing | Priority, weighted, round-robin and latency policies. Retries with backoff and jitter, fallback chains, a circuit breaker per target. Weighted key pools, optionally limited per target. |
+| Routing | Priority, weighted, round-robin and latency policies. Retries with backoff and jitter, fallback chains, a circuit breaker per target. A prompt too long for one model moves to the next. Weighted key pools, optionally limited per target. |
 | Governance | Teams and hashed virtual keys with allowed routes, expiry and revocation, managed with the CLI. Optional Redis cache shared by instances. |
 | Cost and usage | Model prices in the config and a US dollar cost for every request, from its token usage. A usage record for every request, written to the database in batches off the request path. |
 | Tracing | An OpenTelemetry span for every chat request and every provider attempt, with the route, target, outcome, tokens and cost. Exported over OTLP. |
@@ -177,6 +177,8 @@ Every provider also accepts `base_url` (to override the default) and `timeout_s`
 | `circuit_breaker.cooldown_s` | top level | `30` | Time before a skipped target gets one probe request |
 
 A key that fails authentication is disabled. A rate-limited key rests for its `Retry-After`, and another key in the pool is used. Key health is shared: a target limited to some keys sees the same disabled and resting keys as every other target of that provider. When none of a target's keys is usable, the next target is tried. Streams fall back only before the first chunk; after that, a failure ends the stream with an error event.
+
+A provider `400` usually means the request is broken, so Prism returns it and stops. The exception is a request that is valid but beyond this model's limits: a prompt longer than its context window, a `max_tokens` above its output limit, or a parameter it does not support. Prism then tries the next target without retrying the same one. If every target hits a limit, the caller gets `400` with code `context_length_exceeded` (or `unsupported_by_model`); if any target failed for another reason, such as an outage, that error is returned instead. A provider that does not know the configured model also moves to the next target. None of these trips the circuit breaker. See [ADR 0019](docs/adr/0019-fall-back-when-a-model-cannot-serve-the-request.md).
 
 ### Exact response caching
 

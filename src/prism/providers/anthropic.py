@@ -24,6 +24,7 @@ from prism.core.types import (
 from prism.providers.http import (
     ContentBlockedError,
     HTTPAdapter,
+    MalformedRequestError,
     UnsupportedRequestError,
     UpstreamHTTPError,
     UpstreamProtocolError,
@@ -66,8 +67,8 @@ _ERROR_KINDS = {
     "authentication_error": ErrorKind.AUTH_FAILED,
     "permission_error": ErrorKind.AUTH_FAILED,
     "invalid_request_error": ErrorKind.INVALID_REQUEST,
-    "request_too_large": ErrorKind.INVALID_REQUEST,
-    "not_found_error": ErrorKind.INVALID_REQUEST,
+    "request_too_large": ErrorKind.TARGET_UNSUITABLE,
+    "not_found_error": ErrorKind.UPSTREAM_MODEL_NOT_FOUND,
 }
 
 
@@ -293,7 +294,7 @@ def _tool_choice(req: ChatRequest) -> dict[str, Any] | None:
     elif isinstance(choice, dict):
         name = obj(choice.get("function")).get("name")
         if not name:
-            raise UnsupportedRequestError("tool_choice must name a function")
+            raise MalformedRequestError("tool_choice must name a function")
         result = {"type": "tool", "name": name}
     else:
         raise UnsupportedRequestError(f"tool_choice '{choice}' is not supported")
